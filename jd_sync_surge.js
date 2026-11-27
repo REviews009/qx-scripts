@@ -1,30 +1,28 @@
 // ==========================================
 // JD wskey + cookie 同步青龙（Surge http-request 脚本）
-// 【设计目标】
-//   每次重新打开 JD = 一轮完整流程：
-//   🚀 开始同步青龙 → 📥 获取到 WSKEY → 📥 获取到 Cookie
-//   → ⏳ 开始同步到青龙 → ✅ 同步成功 / ⚠️ 同步失败
+// 【精简通知版】
+//   一轮流程最多 3 条通知：
+//   ① ⏳ 开始同步到青龙（副标题/内容含：已抓取 WSKEY + Cookie，账号 xxx）
+//   ② ✅ 同步成功 / ⚠️ 同步失败
+//   ③（仅当只抓到 cookie 等不到 wskey 时）⌛ 仍在等待 WSKEY，每会话一次
+//   "开始/获取到WSKEY/获取到Cookie" 三条合并为 ①，弹窗数量断崖式减少，
+//   并发竞态即使发生也不会再造成弹窗轰炸
 //
-// 【核心规则】
-//   1. 必须【先拿到 wskey、再拿到 cookie】，两个都到手才同步，
-//      缺任何一个只静默等待（10 秒后提示一次"仍在等待 wskey"）
-//   2. 每次新会话（距上次京东流量超过 30 秒）自动清空缓存，
-//      从头抓全新值，绝不使用旧缓存上传
-//   3. 同一个会话内如果 wskey 或 cookie 的值发生变化（重新登录），
-//      该账号解锁，允许再同步一次
-//   4. 每个账号每个会话只同步一次，绝不刷屏
-//   5. 所有通知按"类型+账号"做 5 秒冷却，并发请求竞态不会造成重复弹窗
-//   6. 多账号支持：wskey/cookie 各自记录所属 pin，账号不串
+// 【核心规则不变】
+//   1. wskey + cookie 两个都到手才同步，缺一个只静默等待
+//   2. 距上次京东流量超过 30 秒 → 新会话，清空缓存抓全新值
+//   3. 会话内值变化（重新登录）自动解锁重新同步
+//   4. 每账号每会话只同步一次；所有通知按"类型#账号"5 秒冷却
 // ==========================================
 
 const QL_URL = 'https://www-al.r47308557.nyat.app:53505';
 const QL_CLIENT_ID = 'Y57RsFPVBbz-';
 const QL_CLIENT_SECRET = 'UmUwXTnVE0qM1_pLCRNCfvdA';
 
-const SESSION_GAP_MS  = 30 * 1000;   // 超过 30 秒没有京东流量 → 下次算新会话
-const WSKEY_WAIT_MS   = 10 * 1000;   // 只有 cookie 时，10 秒后提示一次仍在等 wskey
-const RETRY_GAP_MS    = 8 * 1000;    // 同一账号两次同步尝试至少间隔（失败重试用）
-const NOTIFY_GAP_MS   = 5000;        // 同类通知最小间隔（防并发重复弹窗）
+const SESSION_GAP_MS = 30 * 1000;   // 超过 30 秒无京东流量 → 下次算新会话
+const WSKEY_WAIT_MS  = 10 * 1000;   // 只有 cookie 时 10 秒后提示一次
+const RETRY_GAP_MS   = 8 * 1000;    // 同账号两次同步尝试最小间隔
+const NOTIFY_GAP_MS  = 5000;        // 同类通知最小冷却
 
 const DEBUG = true;
 
@@ -37,7 +35,6 @@ const S = {
 };
 const log = (...args) => { if (DEBUG) console.log('[JD]', ...args); };
 
-// 通知：按 "类型#账号" 冷却，杜绝并发竞态导致的重复弹窗
 function notify(type, title, subtitle, body) {
     const key = 'JD_NT#' + type;
     const last = parseInt(S.get(key) || '0');
@@ -77,7 +74,6 @@ if (!cookie && !body) {
     main();
 }
 
-// 三级查找：cookie → body → URL 参数
 function pick(key) {
     const ckRe = new RegExp('(?:^|;|&|\\s)\\s*' + key + '=([^;&\\s]+)');
     let m = cookie.match(ckRe) || body.match(ckRe);
@@ -91,15 +87,9 @@ function decode(s) {
 }
 
 // ======================
-// 状态（单一 JSON blob，会话化）
-// st = {
-//   act: 最后活动时间,
-//   started: 本会话是否已弹"开始",
-//   waitNotified: 本会话是否已提示"等待 wskey",
-//   orphan: { wskey, t } 无 pin 的暂存 wskey,
-//   accts: { pinKey: { wskey, wskeyPin, ck, ckPin, ckTime,
-//                      wkNotified, ckNotified, synced, lastTry } }
-// }
+// 状态
+// st = { act, waitNotified, orphan:{wskey,t},
+//        accts: { pinKey: { wskey, wskeyPin, ck, ckPin, ckTime, synced, lastTry } } }
 // ======================
 function loadState() {
     try { return JSON.parse(S.get('JD_STATE')) || null; } catch { return null; }
@@ -124,25 +114,20 @@ function main() {
     const now = Date.now();
     let st = loadState();
 
-    // ---------- 会话判断：超过 SESSION_GAP_MS → 全新会话，清空重来 ----------
+    // ---------- 会话判断：超时 → 全新会话，清空重来 ----------
     if (!st || now - (st.act || 0) > SESSION_GAP_MS) {
-        st = { act: now, started: false, waitNotified: false, orphan: null, accts: {} };
+        st = { act: now, waitNotified: false, orphan: null, accts: {} };
         log('=== NEW SESSION, all caches cleared ===');
     }
     st.act = now;
 
-    // ---------- 无 pin：wskey 先暂存，等带 pin 的请求认领 ----------
+    // ---------- 无 pin：wskey 暂存（静默，不弹窗），等带 pin 的请求认领 ----------
     if (!pin) {
-        if (wskey) {
-            ensureStartNotify(st);
-            if (!st.orphan || st.orphan.wskey !== wskey) {
-                st.orphan = { wskey: wskey, t: now };
-                saveState(st);
-                notify('GOT_WSKEY#?', '📥 获取到 WSKEY', '账号待确认', '等待带 pin 的请求自动关联');
-            }
+        if (wskey && (!st.orphan || st.orphan.wskey !== wskey)) {
+            st.orphan = { wskey: wskey, t: now };
         }
         saveState(st);
-        log('NO PIN, exit');
+        log('NO PIN, wskey stashed silently');
         $done({});
         return;
     }
@@ -152,11 +137,11 @@ function main() {
     if (!a) {
         a = st.accts[pinKey] = {
             wskey: '', wskeyPin: '', ck: '', ckPin: '', ckTime: 0,
-            wkNotified: false, ckNotified: false, synced: false, lastTry: 0
+            synced: false, lastTry: 0
         };
     }
 
-    // ---------- 认领无主 wskey（10 分钟内有效） ----------
+    // ---------- 认领无主 wskey（10 分钟内有效，静默） ----------
     if (!a.wskey && st.orphan && st.orphan.wskey && now - st.orphan.t < 10 * 60 * 1000) {
         log('Adopt orphan wskey for', pinKey);
         a.wskey = st.orphan.wskey;
@@ -164,46 +149,27 @@ function main() {
         st.orphan = null;
     }
 
-    // ---------- 抓取 wskey ----------
+    // ---------- 抓取 wskey（静默入库，变化则解锁重同步） ----------
     if (wskey && a.wskey !== wskey) {
-        ensureStartNotify(st);
-        const isFirst = !a.wskey;
+        if (a.wskey) log('WSKEY changed for', pinKey, '→ unlock resync');
         a.wskey = wskey;
         a.wskeyPin = pin;
-        if (isFirst) {
-            if (!a.wkNotified) {
-                a.wkNotified = true;
-                notify('GOT_WSKEY#' + pinKey, '📥 获取到 WSKEY', '账号: ' + pinKey, '');
-            }
-        } else {
-            // 会话内值变化（重新登录）→ 解锁允许再同步
-            a.synced = false;
-            notify('GOT_WSKEY#' + pinKey, '📥 WSKEY 已更新', '账号: ' + pinKey, '将使用新值重新同步');
-        }
+        a.synced = false;
     }
 
-    // ---------- 抓取 cookie ----------
+    // ---------- 抓取 cookie（静默入库，变化则解锁重同步） ----------
     if (ptKey) {
         const ck = `pt_key=${ptKey};pt_pin=${pin};`;
         if (a.ck !== ck) {
-            ensureStartNotify(st);
-            const isFirst = !a.ck;
+            if (a.ck) log('COOKIE changed for', pinKey, '→ unlock resync');
             a.ck = ck;
             a.ckPin = pin;
             a.ckTime = now;
-            if (isFirst) {
-                if (!a.ckNotified) {
-                    a.ckNotified = true;
-                    notify('GOT_CK#' + pinKey, '📥 获取到 Cookie', '账号: ' + pinKey, '');
-                }
-            } else {
-                a.synced = false;
-                notify('GOT_CK#' + pinKey, '📥 Cookie 已更新', '账号: ' + pinKey, '将使用新值重新同步');
-            }
+            a.synced = false;
         }
     }
 
-    // ---------- 只有 cookie、还没等到 wskey：提示一次，继续等 ----------
+    // ---------- 只有 cookie、还没等到 wskey：每会话提示一次 ----------
     if (a.ck && !a.wskey && !st.waitNotified && now - a.ckTime > WSKEY_WAIT_MS) {
         st.waitNotified = true;
         saveState(st);
@@ -213,7 +179,7 @@ function main() {
         return;
     }
 
-    // ---------- 【硬性条件】wskey + cookie 都到手才同步 ----------
+    // ---------- 【硬性条件】两个都到手才同步 ----------
     if (!a.wskey || !a.ck) {
         saveState(st);
         log('Need BOTH. wskey:', !!a.wskey, '| cookie:', !!a.ck, '| keep waiting');
@@ -229,7 +195,7 @@ function main() {
         return;
     }
 
-    // 本会话该账号已同步过（且值没变化）→ 静默
+    // 本会话该账号已同步过且值未变 → 静默
     if (a.synced) {
         saveState(st);
         log('Already synced this session for', pinKey);
@@ -255,8 +221,11 @@ function main() {
     ];
 
     log('BOTH captured. Syncing:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
-    notify('SYNC_GO#' + pinKey, '⏳ 开始同步到青龙', '账号: ' + pinKey,
-        tasks.map(t => t.name).join(' + '));
+
+    // 唯一的"开始"通知：把抓取结果合并进这一条
+    notify('SYNC_GO#' + pinKey, '⏳ 开始同步到青龙',
+        '账号: ' + pinKey,
+        '已抓取 WSKEY + Cookie，正在写入青龙');
 
     // ======================
     // TOKEN（带重试）
@@ -367,7 +336,7 @@ function main() {
     // 主流程
     // ======================
     getToken(function (token) {
-        if (!token) return;   // finish 已在 getToken 内调用
+        if (!token) return;
 
         const results = [];
         let i = 0;
@@ -387,7 +356,6 @@ function main() {
     });
 
     function finish(success, detail) {
-        // 重新取最新状态再写，避免覆盖并发请求的抓取结果
         const cur = loadState() || st;
         const acc = cur.accts[pinKey];
         if (success && acc) acc.synced = true;
@@ -402,12 +370,4 @@ function main() {
         }
         $done({});
     }
-}
-
-// "开始"通知：每会话一次；先写标记并落盘再弹，配合通知冷却防并发重复
-function ensureStartNotify(st) {
-    if (st.started) return;
-    st.started = true;
-    saveState(st);
-    notify('START', '🚀 开始同步青龙', '正在获取 wskey 和 cookie', '检测到京东流量，开始全新抓取');
 }
