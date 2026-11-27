@@ -1,12 +1,18 @@
 // ==========================================
-// JD wskey + cookie 同步青龙
+// JD wskey + cookie 同步青龙（Surge http-request 脚本）
 // 【本次修改】
-// 1. 去掉域名限制：请求 cookie 里只要有 pin + pt_key 就触发同步
-//    （原逻辑必须等到 mars.jd.com 的请求才同步，而 App 流量几乎都是
-//     api.m.jd.com，导致 pt_key 永远等不到同步 → cookie 从不更新）
-// 2. wskey 早退分支改为"只有当前请求里没有 pt_key 时才只保存不同步"
-// 3. findEnv 同时按编码/解码两种 pin 匹配旧变量，避免重复创建
-// 4. 保存 wskey 时记录所属 pin，防止多账号时把 A 的 wskey 配到 B 的 pin 上
+// 1. 通知收敛：删除"启动/保存/单个变量成功"等所有中间弹窗，
+//    只在一次真正同步结束后弹 1 条汇总（成功或失败）；
+//    数据与上次同步相比没变化时 → 完全静默，不同步也不弹窗
+// 2. 同步更准：
+//    - Cookie 头大小写不敏感读取，兼容数组形式；请求 body 里
+//      带 wskey/pt_key/pin 的也能提取
+//    - 以"解码后的 pin"作为账号主键；wskey 记录所属 pin，
+//      同步时用 wskey 自己的 pin 组装 JD_WSCK，多账号不串号
+//    - findEnv 同时按编码/解码 pin 值 + 备注匹配，避免重复创建
+// 3. 触发规则：只有 pin + pt_key 的请求触发同步；
+//    只有 wskey 的请求只静默入库，等 pt_key 请求一起同步
+// 4. 修复 token "无 token" 分支 throw 被 catch、不走重试的 bug
 // ==========================================
 
 const QL_URL = 'https://www-al.r47308557.nyat.app:53505';
@@ -14,358 +20,327 @@ const QL_CLIENT_ID = 'Y57RsFPVBbz-';
 const QL_CLIENT_SECRET = 'UmUwXTnVE0qM1_pLCRNCfvdA';
 
 // ======================
-// 存储
+// 存储 / 日志
 // ======================
 const S = {
     get: k => { try { return $persistentStore.read(k); } catch { return null; } },
     set: (k, v) => { try { $persistentStore.write(String(v), k); } catch {} }
 };
-
-// ======================
-// 日志
-// ======================
 const log = (...args) => console.log('[JD]', ...args);
 
 // ======================
-// 通知（带冷却）
+// 通知：只在一个同步流程结束时调用一次
 // ======================
-function notify(type, title, subtitle, body) {
-    const key = `JD_NOTIFY_${type}`;
-    const last = parseInt(S.get(key) || '0');
-    if (Date.now() - last > 30000) {  // 30秒冷却
-        S.set(key, Date.now());
-        $notification.post(title, subtitle || '', body || '');
-        log('NOTIFY:', type, title);
-    } else {
-        log('NOTIFY SKIP:', type);
-    }
+function notifyOnce(title, subtitle, body) {
+    $notification.post(title, subtitle || '', body || '');
+    log('NOTIFY:', title);
 }
 
 // ======================
-// 解析请求（先解析，不受锁影响）
+// 解析请求
 // ======================
-const url = $request.url || '';
 const headers = $request.headers || {};
-const cookie = (headers.Cookie || headers.cookie || '').toString();
+const url = $request.url || '';
+const body = typeof $request.body === 'string' ? $request.body : '';
 
-log('URL:', url.substring(0, 60));
-
-if (!cookie) {
-    log('NO COOKIE');
-    $done({});
-    return;
-}
-
-// ======================
-// 提取字段
-// ======================
-let pin = (cookie.match(/pin=([^;]+)/) || [])[1] || '';
-let wskey = (cookie.match(/wskey=([^;]+)/) || [])[1] || '';
-let ptKey = (cookie.match(/pt_key=([^;]+)/) || [])[1] || '';
-
-log('pin:', pin ? 'YES' : 'NO');
-log('wskey:', wskey ? 'YES' : 'NO');
-log('ptKey:', ptKey ? 'YES' : 'NO');
-
-// 解码 pin
-let pinDecoded = pin;
-try { if (pin) pinDecoded = decodeURIComponent(pin); } catch (e) {}
-
-// ======================
-// 判断请求类型
-// 【修改】不再限定域名：
-//   - cookie 里有 wskey → wskey 数据
-//   - cookie 里同时有 pin + pt_key → 可触发同步
-// ======================
-const isWskeyRequest = !!wskey;
-const isCookieRequest = !!pin && !!ptKey;
-
-log('isWskey:', isWskeyRequest);
-log('isCookie:', isCookieRequest);
-
-// ======================
-// 保存数据（在锁之前，不受锁影响）
-// ======================
-let wskeyChanged = false;
-
-if (pin) {
-    S.set('JD_PIN_TEMP', pin);
-    log('PIN saved');
-}
-
-if (wskey) {
-    const oldWskey = S.get('JD_WSKEY_TEMP');
-    if (oldWskey && oldWskey !== wskey) {
-        log('WSKEY CHANGED! old:', oldWskey.substring(0, 20) + '...', 'new:', wskey.substring(0, 20) + '...');
-        wskeyChanged = true;
-        // 标记 wskey 已变更，需要重新同步
-        S.set('JD_WSKEY_NEED_SYNC', '1');
-    }
-    S.set('JD_WSKEY_TEMP', wskey);
-    S.set('JD_WSKEY_PIN', pin || S.get('JD_PIN_TEMP') || '');  // 【新增】记录 wskey 所属账号
-    S.set('JD_WSKEY_TIME', Date.now());
-    log('WSKEY saved');
-}
-
-if (ptKey && pin) {
-    S.set('JD_COOKIE_TEMP', `pt_key=${ptKey};pt_pin=${pin};`);
-    log('COOKIE saved');
-}
-
-// ======================
-// 【修改】只有 wskey、没有 pt_key 的请求：只保存，不同步
-// （原来只要命中 api.m.jd.com 就直接返回，即使该请求同时带了 pt_key 也不同步）
-// ======================
-if (isWskeyRequest && !isCookieRequest) {
-    log('WSKEY request: save only (no pt_key in this request)');
-    if (wskeyChanged) {
-        notify('WSKEY_SAVE', '🟡 WSKEY 已更新', '账号: ' + pinDecoded, '新 WSKEY 已保存，等待带 pt_key 的请求触发同步');
-    } else {
-        notify('WSKEY_SAVE', '🟡 WSKEY 已保存', '账号: ' + pinDecoded, '等待带 pt_key 的请求触发同步');
-    }
-    $done({});
-    return;
-}
-
-// ======================
-// 没有 pin + pt_key：结束
-// ======================
-if (!isCookieRequest) {
-    log('Not syncable (no pin + pt_key)');
-    $done({});
-    return;
-}
-
-// ======================
-// 带 pin + pt_key 的请求：同步 wskey + cookie
-// ======================
-const savedWskey = S.get('JD_WSKEY_TEMP');
-const savedWskeyPin = S.get('JD_WSKEY_PIN') || '';
-const savedPin = pin || S.get('JD_PIN_TEMP') || '';
-const needSyncWskey = S.get('JD_WSKEY_NEED_SYNC') === '1';
-
-log('savedWskey:', savedWskey ? 'YES' : 'NO');
-log('savedWskeyPin:', savedWskeyPin || '(unknown)');
-log('savedPin:', savedPin);
-log('needSyncWskey:', needSyncWskey);
-
-if (!savedPin) {
-    log('NO PIN');
-    $done({});
-    return;
-}
-
-// 构建任务
-const tasks = [];
-
-// 【修改】wskey 只有所属账号匹配时才同步，避免多账号串号
-if (savedWskey && (!savedWskeyPin || savedWskeyPin === savedPin)) {
-    tasks.push({ name: 'JD_WSCK', value: `pin=${savedPin};wskey=${savedWskey};` });
-    log('TASK: JD_WSCK' + (needSyncWskey ? ' (new/changed)' : ' (existing)'));
-} else if (savedWskey) {
-    log('WSKEY belongs to another pin, skip JD_WSCK');
-}
-
-if (ptKey && pin) {
-    tasks.push({ name: 'JD_COOKIE', value: `pt_key=${ptKey};pt_pin=${pin};` });
-    log('TASK: JD_COOKIE');
-}
-
-if (tasks.length === 0) {
-    log('No tasks');
-    $done({});
-    return;
-}
-
-log('Tasks:', tasks.map(t => t.name).join(', '));
-
-// ======================
-// 执行锁（只锁同步，不锁保存；按账号锁，wskey 变更时可强制突破）
-// ======================
-const LOCK_KEY = 'JD_SYNC_LOCK_' + savedPin;
-const now = Date.now();
-const lastLock = parseInt(S.get(LOCK_KEY) || '0');
-
-if (!needSyncWskey && (now - lastLock < 30000)) {
-    log('LOCKED for', savedPin, ':', now - lastLock, 'ms ago');
-    $done({});
-    return;
-}
-S.set(LOCK_KEY, now);
-
-// 只弹一次启动通知
-notify('START', '🚀 京东同步启动', '账号: ' + pinDecoded, '同步 ' + tasks.map(t => t.name).join(' + ') + ' 到青龙');
-
-// ======================
-// TOKEN（带重试机制）
-// ======================
-function getToken(cb, retries = 0) {
-    const MAX_RETRIES = 2;
-    const RETRY_DELAY = 1000;  // 1秒延迟
-
-    const tokenUrl = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) +
-                     '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
-
-    $httpClient.get(tokenUrl, function (err, res, body) {
-        if (!err && body) {
-            try {
-                const j = JSON.parse(body);
-                const token = j.data?.token || null;
-
-                if (token) {
-                    log('Token OK (retry: ' + retries + ')');
-                    cb(token);
-                    return;
-                } else {
-                    throw new Error('No token in response: ' + (j.message || JSON.stringify(j)));
-                }
-            } catch (parseErr) {
-                log('Token parse error:', parseErr.message);
-                cb(null);
-                return;
-            }
+// 大小写不敏感取 header，兼容 Surge 返回数组的情况
+function getHeader(name) {
+    for (const k in headers) {
+        if (k.toLowerCase() === name.toLowerCase()) {
+            const v = headers[k];
+            return Array.isArray(v) ? v.join('; ') : String(v);
         }
-
-        // 网络错误或无响应，尝试重试
-        if (retries < MAX_RETRIES) {
-            log('Token failed, retry ' + (retries + 1) + '/' + MAX_RETRIES +
-                ', delay ' + RETRY_DELAY + 'ms', err ? err.message || err : 'empty body');
-
-            setTimeout(function () {
-                getToken(cb, retries + 1);
-            }, RETRY_DELAY);
-        } else {
-            log('Token failed after ' + MAX_RETRIES + ' retries');
-            notify('FAIL_TOKEN', '❌ Token 失败', '青龙登录失败，已重试 ' + MAX_RETRIES + ' 次', '');
-            cb(null);
-        }
-    });
+    }
+    return '';
 }
 
-// ======================
-// 查找 ENV
-// ======================
-function findEnv(token, name, matchPin, cb) {
-    // 【修改】同时匹配编码/解码两种 pin，避免因编码差异找不到旧变量而重复创建
-    const pins = [matchPin];
-    try {
-        const d = decodeURIComponent(matchPin);
-        if (d && d !== matchPin) pins.push(d);
-    } catch (e) {}
+const cookie = getHeader('Cookie');
 
-    const searchUrl = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
-    $httpClient.get({ url: searchUrl, headers: { Authorization: 'Bearer ' + token } }, function (err, res, body) {
-        if (err || !body) { log('Search failed'); cb(null); return; }
-        try {
-            const list = JSON.parse(body).data || [];
-            const env = list.find(x => x.name === name && x.value && pins.some(p => x.value.includes(p)));
-            log('ENV', name, env ? 'FOUND (id:' + env.id + ')' : 'NEW');
-            cb(env || null);
-        } catch { cb(null); }
-    });
+if (!cookie && !body) {
+    log('NO COOKIE / NO BODY');
+    $done({});
+} else {
+    main();
 }
 
-// ======================
-// 启用 ENV
-// ======================
-function enableEnv(token, id) {
-    if (!id) return;
-    $httpClient.put({
-        url: QL_URL + '/open/envs/enable?t=' + Date.now(),
-        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify([id])
-    }, function (err, res, body) {
-        log('Enable', id, body || err || 'ok');
-    });
+// 从 cookie 或 body 里取字段（分隔符兼容 ; 和 &）
+function pick(key) {
+    const re = new RegExp('(?:^|[;&])\\s*' + key + '=([^;&\\s]+)');
+    const c = (cookie.match(re) || [])[1] || '';
+    if (c) return c;
+    return (body.match(re) || [])[1] || '';
 }
 
-// ======================
-// 同步单个
-// ======================
-function syncOne(token, task, done) {
-    findEnv(token, task.name, savedPin, function (env) {
-        const reqHeaders = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
-
-        const doRequest = function (cb) {
-            if (env && env.id) {
-                log('UPDATE', task.name);
-                $httpClient.put({
-                    url: QL_URL + '/open/envs?t=' + Date.now(),
-                    headers: reqHeaders,
-                    body: JSON.stringify({ id: env.id, name: task.name, value: task.value, remarks: savedPin })
-                }, cb);
-            } else {
-                log('CREATE', task.name);
-                $httpClient.post({
-                    url: QL_URL + '/open/envs?t=' + Date.now(),
-                    headers: reqHeaders,
-                    body: JSON.stringify([{ name: task.name, value: task.value, remarks: savedPin }])
-                }, cb);
-            }
-        };
-
-        doRequest(function (err, res, body) {
-            if (err || !body) {
-                log(task.name, 'failed: network');
-                notify('FAIL_' + task.name, '❌ ' + task.name + ' 失败', '网络错误', '');
-                done();
-                return;
-            }
-
-            let r;
-            try { r = JSON.parse(body); } catch {
-                log(task.name, 'failed: parse');
-                notify('FAIL_' + task.name, '❌ ' + task.name + ' 失败', '解析错误', '');
-                done();
-                return;
-            }
-
-            if (r.code !== 200) {
-                log(task.name, 'failed:', r.message);
-                notify('FAIL_' + task.name, '❌ ' + task.name + ' 失败', r.message || '', '');
-                done();
-                return;
-            }
-
-            log(task.name, 'success');
-            notify('SUCCESS_' + task.name, '✅ ' + task.name + ' 成功', '账号: ' + pinDecoded, env ? '已更新青龙' : '首次写入青龙');
-
-            // wskey 同步成功后，清除需要同步的标记
-            if (task.name === 'JD_WSCK') {
-                S.set('JD_WSKEY_NEED_SYNC', '0');
-                log('WSKEY sync flag cleared');
-            }
-
-            if (env && env.id) {
-                enableEnv(token, env.id);
-            }
-
-            done();
-        });
-    });
+function decode(s) {
+    try { return decodeURIComponent(s); } catch { return s; }
 }
 
-// ======================
-// 主流程
-// ======================
-getToken(function (token) {
-    if (!token) {
-        log('NO TOKEN');
+function main() {
+    // ======================
+    // 提取字段（cookie 优先，body 兜底）
+    // ======================
+    let pin    = pick('pin') || pick('pt_pin');
+    let wskey  = pick('wskey');
+    let ptKey  = pick('pt_key');
+
+    log('URL:', url.substring(0, 60));
+    log('pin:', pin ? 'YES' : 'NO',
+        'wskey:', wskey ? 'YES' : 'NO',
+        'pt_key:', ptKey ? 'YES' : 'NO');
+
+    if (!pin) {
+        log('NO PIN, exit');
         $done({});
         return;
     }
 
-    log('Token OK');
+    // 账号主键：解码后的 pin（不同请求里编码形式可能不同）
+    const pinKey = decode(pin);
 
-    let i = 0;
-    function next() {
-        if (i >= tasks.length) {
-            log('All done');
-            $done({});
-            return;
+    // ======================
+    // 账号记录：按 pinKey 独立存储，wskey 记录所属 pin
+    // ======================
+    const REC_KEY = 'JD_ACC_' + pinKey;
+    let rec = {};
+    try { rec = JSON.parse(S.get(REC_KEY) || '{}') || {}; } catch {}
+
+    let updated = false;
+
+    if (wskey) {
+        // wskey 用它所在请求里的 pin 组装，防止多账号串号
+        if (rec.wskey !== wskey || rec.wskeyPin !== pin) {
+            log('WSKEY captured/changed');
+            updated = true;
         }
-        syncOne(token, tasks[i++], next);
+        rec.wskey = wskey;
+        rec.wskeyPin = pin;
     }
 
-    next();
-});
+    if (ptKey) {
+        // pt_key 和 pin 必须来自同一个请求的同一份 cookie
+        const ck = `pt_key=${ptKey};pt_pin=${pin};`;
+        if (rec.cookie !== ck) {
+            log('COOKIE captured/changed');
+            updated = true;
+        }
+        rec.cookie = ck;
+    }
+
+    if (updated) S.set(REC_KEY, JSON.stringify(rec));
+
+    // ======================
+    // 只有 wskey、没有 pt_key：只入库，不同步（静默）
+    // ======================
+    if (!ptKey) {
+        log('WSKEY-only request: saved, waiting for pt_key request');
+        $done({});
+        return;
+    }
+
+    // ======================
+    // 带 pin + pt_key：决定是否真的需要同步
+    // 与上次已同步成功的值比对，没变化 → 静默结束
+    // ======================
+    const tasks = [];
+    if (rec.wskey) {
+        tasks.push({ name: 'JD_WSCK', value: `pin=${rec.wskeyPin};wskey=${rec.wskey};` });
+    }
+    if (rec.cookie) {
+        tasks.push({ name: 'JD_COOKIE', value: rec.cookie });
+    }
+
+    if (tasks.length === 0) {
+        log('Nothing to sync (no wskey captured yet)');
+        $done({});
+        return;
+    }
+
+    const SYNCED_KEY = 'JD_SYNCED_' + pinKey;
+    let synced = {};
+    try { synced = JSON.parse(S.get(SYNCED_KEY) || '{}') || {}; } catch {}
+
+    const changed = tasks.some(t => synced[t.name] !== t.value);
+    log('changed:', changed);
+
+    if (!changed) {
+        log('Values unchanged since last sync, silent exit');
+        $done({});
+        return;
+    }
+
+    // 短锁：只防同一秒内并发重复触发；有变化时直接放行
+    const LOCK_KEY = 'JD_LOCK_' + pinKey;
+    const now = Date.now();
+    const lastLock = parseInt(S.get(LOCK_KEY) || '0');
+    if (now - lastLock < 5000) {
+        log('Brief lock, exit');
+        $done({});
+        return;
+    }
+    S.set(LOCK_KEY, now);
+
+    log('Syncing:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
+
+    // ======================
+    // TOKEN（带重试）
+    // ======================
+    function getToken(cb, retries = 0) {
+        const MAX_RETRIES = 2, RETRY_DELAY = 1000;
+        const tokenUrl = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) +
+                         '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
+
+        $httpClient.get(tokenUrl, function (err, res, respBody) {
+            let token = null, reason = '';
+
+            if (err) {
+                reason = err.message || String(err);
+            } else {
+                try {
+                    const j = JSON.parse(respBody);
+                    token = (j.data && j.data.token) || null;
+                    if (!token) reason = j.message || 'no token in response';
+                } catch {
+                    reason = 'bad response: ' + String(respBody).substring(0, 60);
+                }
+            }
+
+            if (token) {
+                log('Token OK (retry: ' + retries + ')');
+                cb(token);
+                return;
+            }
+
+            // 【修复】任何失败（含"无 token"）都走统一重试，不再被 catch 吞掉
+            if (retries < MAX_RETRIES) {
+                log('Token failed:', reason, '| retry ' + (retries + 1));
+                setTimeout(() => getToken(cb, retries + 1), RETRY_DELAY);
+            } else {
+                log('Token failed after ' + MAX_RETRIES + ' retries:', reason);
+                finish(false, 'Token 获取失败: ' + reason);
+            }
+        });
+    }
+
+    // ======================
+    // 查找 ENV（按编码/解码 pin + 备注匹配，避免重复创建）
+    // ======================
+    function findEnv(token, name, cb) {
+        const pins = [pin, pinKey, rec.wskeyPin || '', decode(rec.wskeyPin || '')]
+            .filter(p => p);
+        const searchUrl = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
+
+        $httpClient.get({ url: searchUrl, headers: { Authorization: 'Bearer ' + token } }, function (err, res, respBody) {
+            if (err || !respBody) { cb(null); return; }
+            try {
+                const list = JSON.parse(respBody).data || [];
+                const env = list.find(x =>
+                    x.name === name && x.value &&
+                    (pins.some(p => x.value.includes(p)) || String(x.remarks || '').includes(pinKey))
+                );
+                log('ENV', name, env ? 'FOUND (id:' + env.id + ')' : 'NEW');
+                cb(env || null);
+            } catch { cb(null); }
+        });
+    }
+
+    function enableEnv(token, id) {
+        if (!id) return;
+        $httpClient.put({
+            url: QL_URL + '/open/envs/enable?t=' + Date.now(),
+            headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify([id])
+        }, () => {});
+    }
+
+    // ======================
+    // 同步单个变量
+    // ======================
+    function syncOne(token, task, cb) {
+        findEnv(token, task.name, function (env) {
+            const reqHeaders = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+            const commonBody = { name: task.name, value: task.value, remarks: pinKey };
+
+            const doRequest = function (done) {
+                if (env && env.id) {
+                    log('UPDATE', task.name);
+                    $httpClient.put({
+                        url: QL_URL + '/open/envs?t=' + Date.now(),
+                        headers: reqHeaders,
+                        body: JSON.stringify(Object.assign({ id: env.id }, commonBody))
+                    }, done);
+                } else {
+                    log('CREATE', task.name);
+                    $httpClient.post({
+                        url: QL_URL + '/open/envs?t=' + Date.now(),
+                        headers: reqHeaders,
+                        body: JSON.stringify([commonBody])
+                    }, done);
+                }
+            };
+
+            doRequest(function (err, res, respBody) {
+                let ok = false, msg = '';
+                if (err || !respBody) {
+                    msg = '网络错误';
+                } else {
+                    try {
+                        const r = JSON.parse(respBody);
+                        if (r.code === 200) {
+                            ok = true;
+                            msg = env ? '更新成功' : '首次写入';
+                        } else {
+                            msg = r.message || 'code ' + r.code;
+                        }
+                    } catch {
+                        msg = '响应解析失败';
+                    }
+                }
+
+                log(task.name, ok ? 'OK' : 'FAIL:', msg);
+                if (ok && env && env.id) enableEnv(token, env.id);
+                cb(ok, msg, env ? 'update' : 'create');
+            });
+        });
+    }
+
+    // ======================
+    // 主流程：顺序同步 → 汇总 → 只弹 1 条通知
+    // ======================
+    getToken(function (token) {
+        if (!token) return; // finish 已在 getToken 内调用
+
+        const results = [];
+        let i = 0;
+
+        function next() {
+            if (i >= tasks.length) {
+                const allOk = results.every(r => r.ok);
+                const lines = results.map(r =>
+                    (r.ok ? '✅ ' : '❌ ') + r.name + '（' + r.msg + '）'
+                ).join('\n');
+                finish(allOk, lines);
+                return;
+            }
+            const task = tasks[i++];
+            syncOne(token, task, function (ok, msg, kind) {
+                results.push({ name: task.name, ok: ok, msg: msg, kind: kind });
+                next();
+            });
+        }
+        next();
+    });
+
+    // 唯一的通知出口
+    function finish(success, detail) {
+        if (success) {
+            // 记录本次已同步成功的值，之后相同值不再重复同步/弹窗
+            const syncedNow = {};
+            tasks.forEach(t => { syncedNow[t.name] = t.value; });
+            S.set(SYNCED_KEY, JSON.stringify(syncedNow));
+            notifyOnce('✅ 京东同步完成', '账号: ' + pinKey, detail);
+        } else {
+            notifyOnce('⚠️ 京东同步失败', '账号: ' + pinKey, detail);
+        }
+        $done({});
+    }
+}
