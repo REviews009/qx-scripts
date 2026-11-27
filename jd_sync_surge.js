@@ -1,31 +1,27 @@
 // ==========================================
 // JD wskey + cookie 同步青龙（Surge http-request 脚本）
-// 【流程播报版】
-// 打开 JD 后按以下顺序弹通知：
-//   🚀 开始同步青龙（正在获取 cookie 和 wskey）
-//   📥 获取到 Cookie / 📥 获取到 WSKEY
-//   ⏳ 开始同步到青龙
-//   ✅ 同步成功  或  ⚠️ 无法连接青龙，同步失败
-//
-// 【全新抓取】每次"新会话"（距上次活动超过 SESSION_GAP 秒）：
-//   - 清空所有本次缓存的 wskey/cookie，只抓本次会话的全新值
-//   - 绝不回退使用旧的缓存值上传
-//   - 每个会话只同步一次，避免一次打开 JD 弹几十条
+// 【规则】
+// 1. 先抓到 wskey、再抓到 cookie，【两个都拿到】才同步一次
+//    - 缺任何一个：静默等待，绝不同步，也不弹"仅同步 cookie"
+// 2. 通知流程（每次打开 JD 一套，不重复）：
+//    🚀 开始同步青龙 → 📥 获取到 WSKEY → 📥 获取到 Cookie
+//    → ⏳ 开始同步到青龙 → ✅ 同步成功 / ⚠️ 同步失败
+//    "开始"通知只在会话内弹一次（修掉截图里弹两次的竞态）
+// 3. 每次新会话（距上次京东流量超过 SESSION_GAP_MS）清空缓存，
+//    只抓本会话的全新值，绝不用旧缓存上传
 // ==========================================
 
 const QL_URL = 'https://www-al.r47308557.nyat.app:53505';
 const QL_CLIENT_ID = 'Y57RsFPVBbz-';
 const QL_CLIENT_SECRET = 'UmUwXTnVE0qM1_pLCRNCfvdA';
 
-// 距上次活动超过这个毫秒数 → 视为"新打开了 JD"，开启全新会话
+// 距上次京东流量超过这个毫秒数 → 视为重新打开 JD，开启全新会话
 const SESSION_GAP_MS = 60 * 1000;
-// 只有 cookie、迟迟等不到 wskey 时，超过这个时间就只同步 cookie
-const WSKEY_WAIT_MS = 10 * 1000;
 
 const DEBUG = true;
 
 // ======================
-// 存储 / 日志
+// 存储 / 日志 / 通知
 // ======================
 const S = {
     get: k => { try { return $persistentStore.read(k); } catch { return null; } },
@@ -80,48 +76,41 @@ function decode(s) {
 }
 
 function main() {
-    let pin   = pick('pin') || pick('pt_pin');
-    let wskey = pick('wskey');
-    let ptKey = pick('pt_key');
+    const pin   = pick('pin') || pick('pt_pin');
+    const wskey = pick('wskey');
+    const ptKey = pick('pt_key');
 
     log('pin:', pin ? 'YES' : 'NO',
         '| wskey:', wskey ? 'YES' : 'NO',
         '| pt_key:', ptKey ? 'YES' : 'NO');
 
-    // ---------- 本请求没有任何可抓取的内容 ----------
     if (!wskey && !ptKey) {
         log('Nothing to capture');
         $done({});
         return;
     }
 
+    // ---------- 会话检测 ----------
     const now = Date.now();
-
-    // ---------- 会话检测：距上次活动超过 SESSION_GAP → 全新会话 ----------
     const lastAct = parseInt(S.get('JD_ACT') || '0');
     const isNewSession = now - lastAct > SESSION_GAP_MS;
     S.set('JD_ACT', now);
 
     if (isNewSession) {
-        // 清空所有会话缓存（跨账号全清，保证全新抓取）
-        for (const k of ['JD_F_WSKEY', 'JD_F_WSKEY_T', 'JD_F_WSKEY_PIN',
-                         'JD_F_CK', 'JD_F_CK_T', 'JD_F_CK_PIN',
-                         'JD_SYNCED_SESS', 'JD_LAST_SYNC_TRY']) {
+        for (const k of ['JD_F_WSKEY', 'JD_F_WSKEY_PIN', 'JD_F_CK', 'JD_F_CK_PIN',
+                         'JD_START_NOTIFIED', 'JD_SYNCED_SESS', 'JD_LAST_SYNC_TRY']) {
             S.del(k);
         }
         log('=== NEW SESSION, caches cleared ===');
-        notify('🚀 开始同步青龙', '正在获取 cookie 和 wskey', '检测到京东流量，开始全新抓取');
     }
 
     // ---------- 无 pin：wskey 先暂存，等带 pin 的请求认领 ----------
     if (!pin) {
-        if (wskey) {
-            if (S.get('JD_F_WSKEY') !== wskey) {
-                S.set('JD_F_WSKEY', wskey);
-                S.set('JD_F_WSKEY_T', now);
-                S.set('JD_F_WSKEY_PIN', '');
-                notify('📥 获取到 WSKEY', '账号待确认', '等待带 pin 的请求自动关联');
-            }
+        if (wskey && S.get('JD_F_WSKEY') !== wskey) {
+            ensureStartNotify();
+            S.set('JD_F_WSKEY', wskey);
+            S.set('JD_F_WSKEY_PIN', '');
+            notify('📥 获取到 WSKEY', '账号待确认', '等待带 pin 的请求自动关联');
         }
         log('NO PIN, exit');
         $done({});
@@ -130,46 +119,44 @@ function main() {
 
     const pinKey = decode(pin);
 
-    // ---------- 认领无 pin 时暂存的 wskey ----------
-    if (!S.get('JD_F_WSKEY_PIN') && S.get('JD_F_WSKEY') &&
-        now - parseInt(S.get('JD_F_WSKEY_T') || '0') < SESSION_GAP_MS) {
+    // ---------- 认领暂存的无主 wskey ----------
+    if (!S.get('JD_F_WSKEY_PIN') && S.get('JD_F_WSKEY')) {
         log('Adopt orphan wskey for', pinKey);
         S.set('JD_F_WSKEY_PIN', pin);
     }
 
-    // ---------- 抓取（本会话全新值） ----------
-    if (wskey) {
-        if (S.get('JD_F_WSKEY') !== wskey) {
-            S.set('JD_F_WSKEY', wskey);
-            S.set('JD_F_WSKEY_T', now);
-            S.set('JD_F_WSKEY_PIN', pin);
-            notify('📥 获取到 WSKEY', '账号: ' + pinKey, '');
-        }
+    // ---------- 抓取 wskey ----------
+    if (wskey && S.get('JD_F_WSKEY') !== wskey) {
+        ensureStartNotify();
+        S.set('JD_F_WSKEY', wskey);
+        S.set('JD_F_WSKEY_PIN', pin);
+        notify('📥 获取到 WSKEY', '账号: ' + pinKey, '');
     }
 
+    // ---------- 抓取 cookie ----------
     if (ptKey) {
         const ck = `pt_key=${ptKey};pt_pin=${pin};`;
         if (S.get('JD_F_CK') !== ck) {
+            ensureStartNotify();
             S.set('JD_F_CK', ck);
-            S.set('JD_F_CK_T', now);
             S.set('JD_F_CK_PIN', pin);
             notify('📥 获取到 Cookie', '账号: ' + pinKey, '');
         }
     }
 
-    // ---------- 判断是否可以开始同步 ----------
+    // ---------- 【核心规则】两个都拿到，才同步一次 ----------
     const freshWskey = S.get('JD_F_WSKEY');
     const freshCk    = S.get('JD_F_CK');
 
-    if (!freshCk) {
-        // 只有 wskey，还没抓到 cookie，继续等
-        log('Have wskey, waiting for cookie');
+    if (!freshWskey || !freshCk) {
+        log('Need BOTH wskey and cookie. have wskey:', !!freshWskey, '| have cookie:', !!freshCk, '| keep waiting');
         $done({});
         return;
     }
 
-    // cookie 必须和当前账号一致才同步（多账号防串号）
-    if (S.get('JD_F_CK_PIN') !== pin && decode(S.get('JD_F_CK_PIN') || '') !== pinKey) {
+    // cookie 与当前账号一致才同步（多账号防串号）
+    const ckPin = S.get('JD_F_CK_PIN') || '';
+    if (ckPin !== pin && decode(ckPin) !== pinKey) {
         log('Fresh cookie belongs to another pin, skip');
         $done({});
         return;
@@ -182,16 +169,7 @@ function main() {
         return;
     }
 
-    // wskey 还没抓到：等 WSKEY_WAIT_MS，超时就只同步 cookie
-    const ckTime = parseInt(S.get('JD_F_CK_T') || '0');
-    const haveBoth = !!freshWskey;
-    if (!haveBoth && now - ckTime < WSKEY_WAIT_MS) {
-        log('Waiting a bit for wskey...');
-        $done({});
-        return;
-    }
-
-    // 同步节流：两次尝试至少间隔 8 秒（失败重试用）
+    // 同步节流：两次尝试至少间隔 8 秒
     if (now - parseInt(S.get('JD_LAST_SYNC_TRY') || '0') < 8000) {
         log('Sync throttle');
         $done({});
@@ -200,16 +178,14 @@ function main() {
     S.set('JD_LAST_SYNC_TRY', now);
 
     // ---------- 组装任务：只用本会话全新值 ----------
-    const tasks = [];
-    if (haveBoth) {
-        const wkPin = S.get('JD_F_WSKEY_PIN') || pin;
-        tasks.push({ name: 'JD_WSCK', value: `pin=${wkPin};wskey=${freshWskey};` });
-    }
-    tasks.push({ name: 'JD_COOKIE', value: freshCk });
+    const wkPin = S.get('JD_F_WSKEY_PIN') || pin;
+    const tasks = [
+        { name: 'JD_WSCK',   value: `pin=${wkPin};wskey=${freshWskey};` },
+        { name: 'JD_COOKIE', value: freshCk }
+    ];
 
-    log('Tasks:', tasks.map(t => t.name).join(' + '));
-    notify('⏳ 开始同步到青龙', '账号: ' + pinKey,
-        tasks.map(t => t.name).join(' + ') + (haveBoth ? '' : '（未抓到 wskey，仅同步 cookie）'));
+    log('Both captured. Syncing:', tasks.map(t => t.name).join(' + '));
+    notify('⏳ 开始同步到青龙', '账号: ' + pinKey, tasks.map(t => t.name).join(' + '));
 
     // ======================
     // TOKEN（带重试）
@@ -246,7 +222,6 @@ function main() {
     // 查找 ENV（编码/解码 pin + 备注匹配）
     // ======================
     function findEnv(token, name, cb) {
-        const wkPin = S.get('JD_F_WSKEY_PIN') || pin;
         const pins = [pin, pinKey, wkPin, decode(wkPin)].filter(p => p);
         const searchUrl = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
 
@@ -342,13 +317,18 @@ function main() {
 
     function finish(success, detail) {
         if (success) {
-            // 标记本会话已同步，之后同会话内不再重复
-            S.set('JD_SYNCED_SESS', '1');
+            S.set('JD_SYNCED_SESS', '1');   // 本会话已完成，不再重复
             notify('✅ 同步成功', '账号: ' + pinKey, detail);
         } else {
-            // 失败不标记，同会话内后续请求可重试（受 8 秒节流限制）
-            notify('⚠️ 无法连接，同步失败', '账号: ' + pinKey, detail);
+            notify('⚠️ 同步失败', '账号: ' + pinKey, detail);
         }
         $done({});
     }
+}
+
+// "开始"通知：每个会话只弹一次（先设标记再弹，防并发重复）
+function ensureStartNotify() {
+    if (S.get('JD_START_NOTIFIED') === '1') return;
+    S.set('JD_START_NOTIFIED', '1');
+    notify('🚀 开始同步青龙', '正在获取 wskey 和 cookie', '检测到京东流量，开始全新抓取');
 }
