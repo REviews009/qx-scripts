@@ -1,23 +1,20 @@
 // ==========================================
 // JD wskey + cookie 同步青龙（Loon 版 · 老婆手机 · 最终设计）
 //
-// 【并发竞态彻底修复】（对应截图：一次同步弹 5 条"开始"+2 条"成功"）
-//   原因：JD 启动时十几个请求并发进入，Loon 为每个请求开独立脚本实例
-//   并行运行，持久化"读"比"写"慢，所有实例都在别人的标记落盘前读完了
-//   旧状态 → 全部通过检查 → 全部同步、全部弹窗
-//   解法（三层，保证一轮只有 1 个实例执行同步）：
-//     ① 随机抖动 0~120ms：错开并发实例的时点
-//     ② 抢占锁（TTL 15s）：通过检查的实例写锁，后到者见锁即退
-//     ③ 150ms 二次确认：抢到锁后复查锁值，若被覆盖说明真正同时到达，
-//        后写者赢，先写者自动退出 → 恰好一个实例获胜
+// 【第二次打开无消息的 bug 修复】
+//   原因：旧版会话锚定"最后一次流量时间"，JD 在 iOS 后台会持续发
+//   心跳请求，把会话计时不断刷新 → "30 秒无流量"永远不成立 →
+//   会话永不重置 → synced 标记一直挂着 → 再打开全程静默
+//   修复：会话锚点改为"最后一次【同步成功】的时间"：
+//   【距上次同步超过 30 秒再打开 JD = 必然全新抓取 + 同步一次】
+//   30 秒内重复打开只同步一次（防刷屏，属预期行为）
 //
-// 【核心规则】
-//   1. wskey + cookie 两个都到手才同步，缺一个静默等待
-//      （10 秒后提示一次"仍在等待 WSKEY"，每会话一次）
-//   2. 距上次京东流量超过 30 秒 → 新会话，清空缓存抓全新值
-//   3. 会话内值变化（重新登录）自动解锁重新同步
-//   4. 每账号每会话只同步一次
-//   5. 通知：一轮固定 2 条（⏳ 开始同步 → ✅/⚠️ 结果），最多加 1 条等待提示
+// 【并发竞态防护】（一次同步弹 5 条的修复）
+//   ① 随机抖动 0~120ms 错开并发实例
+//   ② 抢占锁（TTL 15s）：后到者见锁即退
+//   ③ 150ms 二次确认：锁被覆盖则自动退出 → 恰好 1 个实例执行
+//
+// 【通知】一轮固定 2 条：⏳ 开始同步 → ✅/⚠️ 结果（+最多 1 条等待提示）
 //
 // Loon http-request 配置（注意 requires-body=true）：
 //   http-request ^https?:\/\/[^=]*\.jd\.com.* script-path=jd-qinglong-sync-loon.js, requires-body=true, tag=JD同步青龙
@@ -27,7 +24,7 @@ const QL_URL = 'https://www.u3866327.nyat.app:55582';
 const QL_CLIENT_ID = 'XvlGPHERmo1-';
 const QL_CLIENT_SECRET = 'd8-pKcFXf3FJsvcp9zNlnc-v';
 
-const SESSION_GAP_MS = 30 * 1000;   // 超过 30 秒无京东流量 → 下次算新会话
+const SESSION_GAP_MS = 30 * 1000;   // 距上次【同步】超过 30 秒 → 新一轮全新抓取
 const WSKEY_WAIT_MS  = 10 * 1000;   // 只有 cookie 时 10 秒后提示一次
 const RETRY_GAP_MS   = 8 * 1000;    // 失败后重试最小间隔
 const NOTIFY_GAP_MS  = 5000;        // 同类通知最小冷却
@@ -82,7 +79,7 @@ if (!cookie && !body) {
     log('NO COOKIE / NO BODY');
     $done({});
 } else {
-    // 【并发修复①】随机抖动，错开并发实例
+    // 【并发防护①】随机抖动，错开并发实例
     const jitter = Math.floor(Math.random() * JITTER_MS);
     log('jitter:', jitter, 'ms');
     setTimeout(main, jitter);
@@ -103,8 +100,11 @@ function decode(s) {
 
 // ======================
 // 状态
-// st = { act, waitNotified, orphan:{wskey,t},
-//        accts: { pinKey: { wskey, wskeyPin, ck, ckPin, ckTime, synced, lastTry } } }
+// st = { orphan:{wskey,t},
+//        accts: { pinKey: {
+//            wskey, wskeyPin, ck, ckPin, ckTime,
+//            waitNotified, synced, lastTry, lastSync(最后同步时间)
+//        } } }
 // ======================
 function loadState() {
     try { return JSON.parse(S.get('JD_STATE')) || null; } catch { return null; }
@@ -128,13 +128,7 @@ function main() {
 
     const now = Date.now();
     let st = loadState();
-
-    // ---------- 会话判断：超时 → 全新会话，清空重来 ----------
-    if (!st || now - (st.act || 0) > SESSION_GAP_MS) {
-        st = { act: now, waitNotified: false, orphan: null, accts: {} };
-        log('=== NEW SESSION, all caches cleared ===');
-    }
-    st.act = now;
+    if (!st) st = { orphan: null, accts: {} };
 
     // ---------- 无 pin：wskey 暂存（静默），等带 pin 的请求认领 ----------
     if (!pin) {
@@ -149,10 +143,16 @@ function main() {
 
     const pinKey = decode(pin);
     let a = st.accts[pinKey];
-    if (!a) {
+
+    // ---------- 【bug 修复】新会话判断：锚定"最后一次同步时间" ----------
+    // 距上次同步超过 30 秒 → 全新会话，该账号缓存全清、从头抓
+    // 后台心跳流量不影响此判断（不再锚定流量时间）
+    if (!a || now - (a.lastSync || 0) > SESSION_GAP_MS) {
+        log('=== NEW SESSION for', pinKey, '(last sync:',
+            a && a.lastSync ? Math.round((now - a.lastSync) / 1000) + 's ago' : 'never', ') ===');
         a = st.accts[pinKey] = {
             wskey: '', wskeyPin: '', ck: '', ckPin: '', ckTime: 0,
-            synced: false, lastTry: 0
+            waitNotified: false, synced: false, lastTry: 0, lastSync: 0
         };
     }
 
@@ -185,8 +185,8 @@ function main() {
     }
 
     // ---------- 只有 cookie、还没等到 wskey：每会话提示一次 ----------
-    if (a.ck && !a.wskey && !st.waitNotified && now - a.ckTime > WSKEY_WAIT_MS) {
-        st.waitNotified = true;
+    if (a.ck && !a.wskey && !a.waitNotified && now - a.ckTime > WSKEY_WAIT_MS) {
+        a.waitNotified = true;
         saveState(st);
         notify('WAIT#' + pinKey, '⌛ 仍在等待 WSKEY', '账号: ' + pinKey,
             '已获取 Cookie，拿到 WSKEY 后自动同步');
@@ -226,12 +226,13 @@ function main() {
         return;
     }
     a.lastTry = now;
-    saveState(st);   // 抓取结果先落盘
+    a.lastSync = now;   // 锚点：以"本次同步发起"开启新一轮计时
+    saveState(st);      // 抓取结果先落盘
 
-    // ---------- 【并发修复②】抢占锁：有锁直接退出 ----------
+    // ---------- 【并发防护②】抢占锁：有锁直接退出 ----------
     const LOCK_KEY = 'JD_LOCK#' + pinKey;
     const lastLock = parseInt(S.get(LOCK_KEY) || '0');
-    if (now - lastLock < LOCK_TTL_MS) {
+    if (now - lastLock < LOCK_TTL_MS && lastLock !== 0) {
         log('Another instance is syncing (lock held), exit');
         $done({});
         return;
@@ -239,7 +240,7 @@ function main() {
     const myClaim = now;
     S.set(LOCK_KEY, String(myClaim));   // 写入自己的锁值
 
-    // ---------- 【并发修复③】150ms 后二次确认：锁还是我的才继续 ----------
+    // ---------- 【并发防护③】150ms 后二次确认：锁还是我的才继续 ----------
     setTimeout(function () {
         const curLock = parseInt(S.get(LOCK_KEY) || '0');
         if (curLock !== myClaim) {
@@ -392,10 +393,9 @@ function main() {
         const cur = loadState() || st;
         const acc = cur.accts && cur.accts[pinKey];
         if (success && acc) acc.synced = true;
-        cur.act = Date.now();
         saveState(cur);
 
-        // 释放锁，失败时后续请求可重试
+        // 释放锁；失败时后续请求可重试（lastSync 已锚定，不影响下一轮判断）
         S.set('JD_LOCK#' + pinKey, '0');
 
         if (success) {
