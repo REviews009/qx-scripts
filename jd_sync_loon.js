@@ -1,19 +1,25 @@
 // ==========================================
-// JD wskey + cookie 同步青龙（Loon 版 · 老婆手机）
-// 与 Surge 最终版同一套设计：
-//   1. wskey + cookie 两个都到手才同步，缺一个只静默等待
+// JD wskey + cookie 同步青龙（Loon 版 · 老婆手机 · 最终设计）
+//
+// 【并发竞态彻底修复】（对应截图：一次同步弹 5 条"开始"+2 条"成功"）
+//   原因：JD 启动时十几个请求并发进入，Loon 为每个请求开独立脚本实例
+//   并行运行，持久化"读"比"写"慢，所有实例都在别人的标记落盘前读完了
+//   旧状态 → 全部通过检查 → 全部同步、全部弹窗
+//   解法（三层，保证一轮只有 1 个实例执行同步）：
+//     ① 随机抖动 0~120ms：错开并发实例的时点
+//     ② 抢占锁（TTL 15s）：通过检查的实例写锁，后到者见锁即退
+//     ③ 150ms 二次确认：抢到锁后复查锁值，若被覆盖说明真正同时到达，
+//        后写者赢，先写者自动退出 → 恰好一个实例获胜
+//
+// 【核心规则】
+//   1. wskey + cookie 两个都到手才同步，缺一个静默等待
 //      （10 秒后提示一次"仍在等待 WSKEY"，每会话一次）
-//   2. 距上次京东流量超过 30 秒 → 新会话，清空缓存抓全新值，
-//      绝不使用旧缓存上传
+//   2. 距上次京东流量超过 30 秒 → 新会话，清空缓存抓全新值
 //   3. 会话内值变化（重新登录）自动解锁重新同步
 //   4. 每账号每会话只同步一次
-//   5. 通知精简为一轮最多 2~3 条：
-//      ⏳ 开始同步 → ✅ 同步成功 / ⚠️ 同步失败（+可能的等待提示）
-//      抓取过程全部静默入库，避免并发竞态造成弹窗轰炸
-//   6. 多账号支持：wskey/cookie 各随自己的 pin，不串号
+//   5. 通知：一轮固定 2 条（⏳ 开始同步 → ✅/⚠️ 结果），最多加 1 条等待提示
 //
-// Loon http-request 脚本配置示例：
-//   [Script]
+// Loon http-request 配置（注意 requires-body=true）：
 //   http-request ^https?:\/\/[^=]*\.jd\.com.* script-path=jd-qinglong-sync-loon.js, requires-body=true, tag=JD同步青龙
 // ==========================================
 
@@ -23,8 +29,11 @@ const QL_CLIENT_SECRET = 'd8-pKcFXf3FJsvcp9zNlnc-v';
 
 const SESSION_GAP_MS = 30 * 1000;   // 超过 30 秒无京东流量 → 下次算新会话
 const WSKEY_WAIT_MS  = 10 * 1000;   // 只有 cookie 时 10 秒后提示一次
-const RETRY_GAP_MS   = 8 * 1000;    // 同账号两次同步尝试最小间隔
+const RETRY_GAP_MS   = 8 * 1000;    // 失败后重试最小间隔
 const NOTIFY_GAP_MS  = 5000;        // 同类通知最小冷却
+const LOCK_TTL_MS    = 15 * 1000;   // 抢占锁有效期
+const CLAIM_WAIT_MS  = 150;         // 抢锁后二次确认的等待
+const JITTER_MS      = 120;         // 入口随机抖动上限
 
 const DEBUG = true;
 
@@ -44,7 +53,7 @@ function notify(type, title, subtitle, body) {
         log('NOTIFY skip (cooldown):', type);
         return;
     }
-    S.set(key, Date.now());
+    S.set(key, Date.now());   // 先写冷却标记再弹，缩小竞态窗口
     $notification.post(title, subtitle || '', body || '');
     log('NOTIFY:', type, '|', title, '|', subtitle || '');
 }
@@ -73,7 +82,10 @@ if (!cookie && !body) {
     log('NO COOKIE / NO BODY');
     $done({});
 } else {
-    main();
+    // 【并发修复①】随机抖动，错开并发实例
+    const jitter = Math.floor(Math.random() * JITTER_MS);
+    log('jitter:', jitter, 'ms');
+    setTimeout(main, jitter);
 }
 
 // 三级查找：cookie → body → URL 参数
@@ -214,156 +226,177 @@ function main() {
         return;
     }
     a.lastTry = now;
-    saveState(st);   // 抓取结果先落盘，再开始网络操作
+    saveState(st);   // 抓取结果先落盘
 
-    // ---------- 组装任务（只用本会话全新值） ----------
-    const wkPin = a.wskeyPin || pin;
-    const tasks = [
-        { name: 'JD_WSCK',   value: `pin=${wkPin};wskey=${a.wskey};` },
-        { name: 'JD_COOKIE', value: a.ck }
-    ];
-
-    log('BOTH captured. Syncing:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
-
-    // 唯一的"开始"通知：把抓取结果合并进这一条
-    notify('SYNC_GO#' + pinKey, '⏳ 开始同步到青龙',
-        '账号: ' + pinKey,
-        '已抓取 WSKEY + Cookie，正在写入青龙');
-
-    // ======================
-    // TOKEN（带重试）
-    // ======================
-    function getToken(cb, retries = 0) {
-        const MAX_RETRIES = 2, RETRY_DELAY = 1000;
-        const tokenUrl = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) +
-                         '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
-
-        $httpClient.get(tokenUrl, function (err, res, respBody) {
-            let token = null, reason = '';
-            if (err) {
-                reason = err.message || String(err);
-            } else {
-                try {
-                    const j = JSON.parse(respBody);
-                    token = (j.data && j.data.token) || null;
-                    if (!token) reason = j.message || 'no token in response';
-                } catch { reason = '响应解析失败'; }
-            }
-
-            if (token) { log('Token OK'); cb(token); return; }
-
-            if (retries < MAX_RETRIES) {
-                log('Token failed:', reason, '| retry ' + (retries + 1));
-                setTimeout(() => getToken(cb, retries + 1), RETRY_DELAY);
-            } else {
-                finish(false, '无法连接青龙：' + reason);
-            }
-        });
+    // ---------- 【并发修复②】抢占锁：有锁直接退出 ----------
+    const LOCK_KEY = 'JD_LOCK#' + pinKey;
+    const lastLock = parseInt(S.get(LOCK_KEY) || '0');
+    if (now - lastLock < LOCK_TTL_MS) {
+        log('Another instance is syncing (lock held), exit');
+        $done({});
+        return;
     }
+    const myClaim = now;
+    S.set(LOCK_KEY, String(myClaim));   // 写入自己的锁值
+
+    // ---------- 【并发修复③】150ms 后二次确认：锁还是我的才继续 ----------
+    setTimeout(function () {
+        const curLock = parseInt(S.get(LOCK_KEY) || '0');
+        if (curLock !== myClaim) {
+            log('Claim lost to another instance, exit silently');
+            $done({});
+            return;
+        }
+
+        doSync();
+    }, CLAIM_WAIT_MS);
 
     // ======================
-    // 查找 ENV（编码/解码 pin + 备注匹配）
+    // 真正的同步流程（每轮只有 1 个实例到这里）
     // ======================
-    function findEnv(token, name, cb) {
-        const pins = [pin, pinKey, wkPin, decode(wkPin)].filter(p => p);
-        const searchUrl = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
+    function doSync() {
+        const wkPin = a.wskeyPin || pin;
+        const tasks = [
+            { name: 'JD_WSCK',   value: `pin=${wkPin};wskey=${a.wskey};` },
+            { name: 'JD_COOKIE', value: a.ck }
+        ];
 
-        $httpClient.get({ url: searchUrl, headers: { Authorization: 'Bearer ' + token } }, function (err, res, respBody) {
-            if (err || !respBody) { cb(null); return; }
-            try {
-                const list = JSON.parse(respBody).data || [];
-                const env = list.find(x =>
-                    x.name === name && x.value &&
-                    (pins.some(p => x.value.includes(p)) || String(x.remarks || '').includes(pinKey))
-                );
-                log('ENV', name, env ? 'FOUND (id:' + env.id + ')' : 'NEW');
-                cb(env || null);
-            } catch { cb(null); }
-        });
-    }
+        log('Claim OK. Syncing:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
 
-    function enableEnv(token, id) {
-        if (!id) return;
-        $httpClient.put({
-            url: QL_URL + '/open/envs/enable?t=' + Date.now(),
-            headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-            body: JSON.stringify([id])
-        }, () => {});
-    }
+        notify('SYNC_GO#' + pinKey, '⏳ 开始同步到青龙',
+            '账号: ' + pinKey,
+            '已抓取 WSKEY + Cookie，正在写入青龙');
 
-    // ======================
-    // 同步单个变量
-    // ======================
-    function syncOne(token, task, cb) {
-        findEnv(token, task.name, function (env) {
-            const reqHeaders = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
-            const commonBody = { name: task.name, value: task.value, remarks: pinKey };
+        // ---------- TOKEN（带重试） ----------
+        function getToken(cb, retries = 0) {
+            const MAX_RETRIES = 2, RETRY_DELAY = 1000;
+            const tokenUrl = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) +
+                             '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
 
-            const doRequest = done => {
-                if (env && env.id) {
-                    log('UPDATE', task.name);
-                    $httpClient.put({
-                        url: QL_URL + '/open/envs?t=' + Date.now(),
-                        headers: reqHeaders,
-                        body: JSON.stringify(Object.assign({ id: env.id }, commonBody))
-                    }, done);
-                } else {
-                    log('CREATE', task.name);
-                    $httpClient.post({
-                        url: QL_URL + '/open/envs?t=' + Date.now(),
-                        headers: reqHeaders,
-                        body: JSON.stringify([commonBody])
-                    }, done);
-                }
-            };
-
-            doRequest(function (err, res, respBody) {
-                let ok = false, msg = '';
-                if (err || !respBody) {
-                    msg = '网络错误';
+            $httpClient.get(tokenUrl, function (err, res, respBody) {
+                let token = null, reason = '';
+                if (err) {
+                    reason = err.message || String(err);
                 } else {
                     try {
-                        const r = JSON.parse(respBody);
-                        if (r.code === 200) { ok = true; msg = env ? '更新成功' : '首次写入'; }
-                        else msg = r.message || 'code ' + r.code;
-                    } catch { msg = '响应解析失败'; }
+                        const j = JSON.parse(respBody);
+                        token = (j.data && j.data.token) || null;
+                        if (!token) reason = j.message || 'no token in response';
+                    } catch { reason = '响应解析失败'; }
                 }
-                log(task.name, ok ? 'OK' : 'FAIL:', msg);
-                if (ok && env && env.id) enableEnv(token, env.id);
-                cb(ok, msg);
+
+                if (token) { log('Token OK'); cb(token); return; }
+
+                if (retries < MAX_RETRIES) {
+                    log('Token failed:', reason, '| retry ' + (retries + 1));
+                    setTimeout(() => getToken(cb, retries + 1), RETRY_DELAY);
+                } else {
+                    finish(false, '无法连接青龙：' + reason);
+                }
             });
+        }
+
+        // ---------- 查找 ENV（编码/解码 pin + 备注匹配） ----------
+        function findEnv(token, name, cb) {
+            const pins = [pin, pinKey, wkPin, decode(wkPin)].filter(p => p);
+            const searchUrl = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
+
+            $httpClient.get({ url: searchUrl, headers: { Authorization: 'Bearer ' + token } }, function (err, res, respBody) {
+                if (err || !respBody) { cb(null); return; }
+                try {
+                    const list = JSON.parse(respBody).data || [];
+                    const env = list.find(x =>
+                        x.name === name && x.value &&
+                        (pins.some(p => x.value.includes(p)) || String(x.remarks || '').includes(pinKey))
+                    );
+                    log('ENV', name, env ? 'FOUND (id:' + env.id + ')' : 'NEW');
+                    cb(env || null);
+                } catch { cb(null); }
+            });
+        }
+
+        function enableEnv(token, id) {
+            if (!id) return;
+            $httpClient.put({
+                url: QL_URL + '/open/envs/enable?t=' + Date.now(),
+                headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+                body: JSON.stringify([id])
+            }, () => {});
+        }
+
+        // ---------- 同步单个变量 ----------
+        function syncOne(token, task, cb) {
+            findEnv(token, task.name, function (env) {
+                const reqHeaders = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+                const commonBody = { name: task.name, value: task.value, remarks: pinKey };
+
+                const doRequest = done => {
+                    if (env && env.id) {
+                        log('UPDATE', task.name);
+                        $httpClient.put({
+                            url: QL_URL + '/open/envs?t=' + Date.now(),
+                            headers: reqHeaders,
+                            body: JSON.stringify(Object.assign({ id: env.id }, commonBody))
+                        }, done);
+                    } else {
+                        log('CREATE', task.name);
+                        $httpClient.post({
+                            url: QL_URL + '/open/envs?t=' + Date.now(),
+                            headers: reqHeaders,
+                            body: JSON.stringify([commonBody])
+                        }, done);
+                    }
+                };
+
+                doRequest(function (err, res, respBody) {
+                    let ok = false, msg = '';
+                    if (err || !respBody) {
+                        msg = '网络错误';
+                    } else {
+                        try {
+                            const r = JSON.parse(respBody);
+                            if (r.code === 200) { ok = true; msg = env ? '更新成功' : '首次写入'; }
+                            else msg = r.message || 'code ' + r.code;
+                        } catch { msg = '响应解析失败'; }
+                    }
+                    log(task.name, ok ? 'OK' : 'FAIL:', msg);
+                    if (ok && env && env.id) enableEnv(token, env.id);
+                    cb(ok, msg);
+                });
+            });
+        }
+
+        // ---------- 主流程 ----------
+        getToken(function (token) {
+            if (!token) return;   // finish 已在 getToken 内调用
+
+            const results = [];
+            let i = 0;
+            (function next() {
+                if (i >= tasks.length) {
+                    const allOk = results.every(r => r.ok);
+                    const lines = results.map(r => (r.ok ? '✅ ' : '❌ ') + r.name + '：' + r.msg).join('\n');
+                    finish(allOk, lines);
+                    return;
+                }
+                const task = tasks[i++];
+                syncOne(token, task, function (ok, msg) {
+                    results.push({ name: task.name, ok: ok, msg: msg });
+                    next();
+                });
+            })();
         });
     }
-
-    // ======================
-    // 主流程
-    // ======================
-    getToken(function (token) {
-        if (!token) return;
-
-        const results = [];
-        let i = 0;
-        (function next() {
-            if (i >= tasks.length) {
-                const allOk = results.every(r => r.ok);
-                const lines = results.map(r => (r.ok ? '✅ ' : '❌ ') + r.name + '：' + r.msg).join('\n');
-                finish(allOk, lines);
-                return;
-            }
-            const task = tasks[i++];
-            syncOne(token, task, function (ok, msg) {
-                results.push({ name: task.name, ok: ok, msg: msg });
-                next();
-            });
-        })();
-    });
 
     function finish(success, detail) {
         const cur = loadState() || st;
-        const acc = cur.accts[pinKey];
+        const acc = cur.accts && cur.accts[pinKey];
         if (success && acc) acc.synced = true;
         cur.act = Date.now();
         saveState(cur);
+
+        // 释放锁，失败时后续请求可重试
+        S.set('JD_LOCK#' + pinKey, '0');
 
         if (success) {
             notify('SYNC_OK#' + pinKey, '✅ 同步成功', '账号: ' + pinKey, detail);
