@@ -268,9 +268,49 @@ function updateAccount(a, map, now) {
 // 状态
 // ======================
 function loadState() {
-    try { return JSON.parse(S.get('JD_STATE')) || null; } catch { return null; }
+    try {
+        const st = JSON.parse(S.get('JD_STATE')) || null;
+        if (!st) return null;
+        if (!st.accts || typeof st.accts !== 'object') st.accts = {};
+        // 逐个账号做结构迁移，避免旧版状态缺少 dev 字段导致静默崩溃
+        Object.keys(st.accts).forEach(function (k) {
+            st.accts[k] = normalizeAccount(st.accts[k], k);
+        });
+        return st;
+    } catch { return null; }
 }
 function saveState(st) { S.set('JD_STATE', JSON.stringify(st)); }
+
+// 兼容旧版脚本（wskey+cookie 简版）留下的 JD_STATE：
+// 旧账号结构没有 dev/ptKey/ptPin，直接使用会让新脚本在 a.dev[k]=v 处静默崩溃
+function normalizeAccount(a, pinKey) {
+    if (!a || typeof a !== 'object') return newAccount();
+    if (!a.dev || typeof a.dev !== 'object') a.dev = {};
+    if (!a.devTs || typeof a.devTs !== 'object') a.devTs = {};
+    if (typeof a.ptKey !== 'string' || !a.ptKey) {
+        // 从旧版 ck（pt_key=xxx;pt_pin=xxx;）迁移登录态
+        let migrated = '';
+        if (typeof a.ck === 'string') {
+            const m = a.ck.match(/pt_key=([^;]+)/);
+            if (m) migrated = m[1];
+        }
+        a.ptKey = migrated;
+    }
+    if (typeof a.ptPin !== 'string' || !a.ptPin) {
+        let migrated = pinKey;
+        if (typeof a.ck === 'string') {
+            const m = a.ck.match(/pt_pin=([^;]+)/);
+            if (m) migrated = safeDecode(m[1]);
+        }
+        a.ptPin = migrated;
+    }
+    if (typeof a.ckPin !== 'string' || !a.ckPin) a.ckPin = a.ptPin || pinKey;
+    if (typeof a.wskey !== 'string') a.wskey = '';
+    if (typeof a.wskeyPin !== 'string' || !a.wskeyPin) a.wskeyPin = a.ptPin || pinKey;
+    if (typeof a.synced !== 'boolean') a.synced = false;
+    if (typeof a.lastTry !== 'number') a.lastTry = 0;
+    return a;
+}
 
 function newAccount() {
     return {
@@ -383,6 +423,7 @@ function main() {
         if (isNewSession) {
             st.waitNotified = {};
             st.syncNotified = {};
+            st.hbNotified = false;
             Object.keys(st.accts || {}).forEach(k => { st.accts[k].synced = false; });
             log('=== NEW SESSION，设备信息缓存保留 ===');
         }
@@ -390,6 +431,16 @@ function main() {
     }
     st.act = now;
     if (!st.accts) st.accts = {};
+    if (st.hbNotified === undefined) st.hbNotified = false;
+
+    // 心跳：每轮会话第一条有效京东请求弹一次（仅 DEBUG 模式），用于确认脚本确实在运行
+    if (DEBUG && !st.hbNotified) {
+        st.hbNotified = true;
+        notify('HEARTBEAT#' + (safeDecode(pinRaw) || 'JD'), '📡 JD同步脚本运行中',
+            '已捕获京东请求',
+            '脚本正常工作中，抓齐字段后自动同步');
+        saveState(st);
+    }
 
     if (!pinRaw) {
         if (wskey && (!st.orphan || st.orphan.wskey !== wskey)) {
@@ -600,9 +651,20 @@ function main() {
     }
 }
 
-if (!cookie && !body) {
+// 只要可能是京东相关请求就交给 main 判断（部分请求设备字段只出现在 URL 查询参数里）
+if (!cookie && !body && !isJDRequest(url)) {
     log('NO COOKIE / NO BODY');
     $done({});
 } else {
-    main();
+    // 任何未捕获错误都会弹窗提示（Surge 默认静默吞掉脚本异常，这是之前"没反应"的元凶之一）
+    try {
+        main();
+    } catch (e) {
+        const msg = (e && e.message) ? e.message : String(e);
+        log('FATAL:', msg);
+        try {
+            $notification.post('⚠️ JD同步脚本出错', '请截图反馈', msg);
+        } catch {}
+        $done({});
+    }
 }
