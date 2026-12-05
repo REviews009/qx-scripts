@@ -258,6 +258,15 @@ function updateAccount(a, map, now) {
     if (wskey && wskey !== a.wskey) { a.wskey = wskey; a.wskeyPin = a.ptPin; a.synced = false; changed = true; }
 
     const dev = extractDevice(map);
+    // 用缓存 UA 兜底推导 d_brand/osVersion（本次请求可能没有 jdapp UA，但历史缓存里有）
+    const uaForDerive = dev.ua || a.dev.ua;
+    if (!dev.d_brand && !a.dev.d_brand && uaForDerive && uaForDerive.indexOf('jdapp;iPhone;') === 0) {
+        dev.d_brand = 'iPhone';
+    }
+    if (!dev.osVersion && !a.dev.osVersion && uaForDerive) {
+        const m = uaForDerive.match(/CPU iPhone OS (\d+(?:_\d+)+) like Mac OS X/);
+        if (m) dev.osVersion = m[1].replace(/_/g, '.');
+    }
     Object.keys(dev).forEach(k => {
         const v = dev[k];
         if (!v) return;
@@ -501,12 +510,16 @@ function main() {
         return;
     }
 
-    if (missing.length) {
-        waitNotify('WAIT_DEV', pinKey, '⌛ 仍在等待设备信息', '账号: ' + pinKey,
-            '缺少: ' + missing.join('、') + '\n' +
-            '修复：① Surge 脚本匹配规则改为 ^https?://([\\w-]+\\.)*jd\\.com/（必须覆盖 sh.jd.com 与 api.m.jd.com）\n' +
-            '② 脚本设置里开启 requires-body（请求体）\n' +
-            '③ 完全退出京东 App 后重新打开（冷启动会带上完整设备参数）');
+    // 分级同步：
+    // - 完整版：wskey + pt_key/pt_pin + 全部设备字段
+    // - 基础版：wskey + pt_key/pt_pin（能带多少设备字段带多少）
+    //   青龙里 JDOOOK 的 cache/accounts 已缓存过设备信息，基础版即可直接运行，
+    //   不再死等设备字段；后续抓齐会自动升级为完整版
+    const isFull = missing.length === 0;
+
+    if (!isFull && a.everFull) {
+        // 曾经写入过完整版，本次请求没带全设备字段 → 不用残缺数据覆盖青龙
+        log('Keep full cookie in QL, skip partial sync for', pinKey);
         $done({});
         return;
     }
@@ -526,17 +539,23 @@ function main() {
     a.lastTry = now;
     saveState(st);
 
+    // 完整版写入全部字段；基础版只写 pt_key;pt_pin（JDOOOK 缓存里已有设备信息时，
+    // 干净的简版 Cookie 才是它 README 认可的用法，半截字段反而会导致校验失败）
+    const cookieValue = isFull
+        ? buildCookie(a)
+        : ('pt_key=' + a.ptKey + ';pt_pin=' + a.ptPin + ';');
     const tasks = [
         { name: 'JD_WSCK', value: 'pin=' + (a.wskeyPin || pinKey) + ';wskey=' + a.wskey + ';' },
-        { name: 'JD_COOKIE', value: buildCookie(a) }
+        { name: 'JD_COOKIE', value: cookieValue }
     ];
 
     const syncStart = Date.now();
     const fields = cookieFieldNames(a);
     const fieldCount = fields.length;
-    log('BOTH captured. Syncing full cookie:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
-    syncNotifyOnce('SYNC_GO', '⏳ 开始同步到青龙', '账号: ' + pinKey,
-        '已抓取 WSKEY + 完整 Cookie（' + fieldCount + ' 个字段），正在写入青龙…');
+    log('Syncing (' + (isFull ? 'FULL' : 'BASIC') + ' cookie):', tasks.map(t => t.name).join(' + '), 'for', pinKey);
+    syncNotifyOnce(isFull ? 'SYNC_GO_FULL' : 'SYNC_GO_BASIC', '⏳ 开始同步到青龙', '账号: ' + pinKey,
+        isFull ? '已抓取 WSKEY + 完整 Cookie（' + fieldCount + ' 个字段），正在写入青龙…'
+               : '已抓取 WSKEY + Cookie（基础版，' + fieldCount + ' 个字段），正在写入青龙…');
 
     getToken(function (token) {
         if (!token) return;
@@ -661,9 +680,20 @@ function main() {
         saveState(cur);
 
         if (success) {
-            syncNotifyOnce('SYNC_OK', '✅ 同步完成',
-                '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
-                detail + '\n字段：' + cookieFieldNames(a).join('、'));
+            if (isFull) {
+                // 完整版写入成功，记住状态，之后残缺数据不再覆盖
+                const cur2 = loadState() || st;
+                const acc2 = cur2.accts[pinKey];
+                if (acc2) { acc2.everFull = true; saveState(cur2); }
+                syncNotifyOnce('SYNC_OK_FULL', '✅ 同步完成（完整版）',
+                    '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
+                    detail + '\n字段：' + cookieFieldNames(a).join('、'));
+            } else {
+                syncNotifyOnce('SYNC_OK_BASIC', '✅ 同步完成（基础版）',
+                    '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
+                    detail + '\n已同步 WSKEY + 登录态' + (missing.length ? '，暂缺：' + missing.join('、') : '') +
+                    '\n青龙已有设备缓存，可直接运行脚本；继续浏览 App 抓齐后自动补全。');
+            }
         } else {
             syncNotifyOnce('SYNC_FAIL', '⚠️ 同步未完成',
                 '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
