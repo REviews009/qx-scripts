@@ -5,7 +5,7 @@
 // 规则：
 // 1. wskey + pt_key/pt_pin 两个都到手才同步
 // 2. 设备信息按账号缓存，跨会话保留；变更时自动解锁重新同步
-// 3. 每账号每会话只同步一次，通知按“类型#账号”冷却
+// 3. 每次抓到完整 JD 信息就同步一次；同一轮会话里每个环节只弹一次
 // 4. 同步 JD_WSCK 与完整版 JD_COOKIE
 // ==========================================
 
@@ -15,7 +15,7 @@ const QL_CLIENT_SECRET = 'UmUwXTnVE0qM1_pLCRNCfvdA';
 
 const SESSION_GAP_MS = 30 * 1000;
 const WSKEY_WAIT_MS = 10 * 1000;
-const RETRY_GAP_MS = 8 * 1000;
+const RETRY_GAP_MS = 0;
 const NOTIFY_GAP_MS = 5000;
 const ORPHAN_TTL_MS = 10 * 60 * 1000;
 
@@ -54,10 +54,10 @@ function safeDecode(s) {
 function decodeForm(s) {
     try { return decodeURIComponent(String(s).replace(/\+/g, ' ')); } catch { return String(s); }
 }
-function notify(type, title, subtitle, body) {
+function notify(type, title, subtitle, body, force) {
     const key = 'JD_NT#' + type;
     const last = parseInt(S.get(key) || '0');
-    if (Date.now() - last < NOTIFY_GAP_MS) {
+    if (!force && Date.now() - last < NOTIFY_GAP_MS) {
         log('NOTIFY skip (cooldown):', type);
         return;
     }
@@ -77,6 +77,14 @@ function getHeader(name) {
         }
     }
     return '';
+}
+
+function isJDRequest(u) {
+    try {
+        const s = String(u || '');
+        const host = s.split('/')[2] || '';
+        return /(^|\.)jd\.com$/i.test(host) || /(^|\.)360buyimg\.com$/i.test(host);
+    } catch { return false; }
 }
 
 function collectFields() {
@@ -279,11 +287,34 @@ function waitNotify(type, pinKey, title, subtitle, body) {
     }
 }
 
+function syncNotifyOnce(type, title, subtitle, body) {
+    if (!st.syncNotified) st.syncNotified = {};
+    if (!st.syncNotified[type]) {
+        st.syncNotified[type] = true;
+        saveState(st);
+        notify(type + '#' + pinKey, title, subtitle, body, true);
+    }
+}
+
 function missingDevice(a) {
     const out = [];
     Object.keys(REQUIRED_DEVICE_LABELS).forEach(k => {
         if (!a.dev[k]) out.push(REQUIRED_DEVICE_LABELS[k]);
     });
+    return out;
+}
+
+function cookieFieldNames(a) {
+    const d = a.dev;
+    const out = ['pt_key', 'pt_pin', 'User-Agent', 'x-api-eid-token', 'uuid',
+        'd_brand', 'd_model', 'osVersion', 'build', 'clientVersion'];
+    if (d.openudid && d.openudid !== d.uuid) out.push('openudid');
+    if (d.screen) out.push('screen');
+    if (d.area) out.push('area');
+    if (d.longitude) out.push('longitude');
+    if (d.latitude) out.push('latitude');
+    if (d.wg) out.push('wg-sdk-token');
+    if (d.unionId) out.push('unionId');
     return out;
 }
 
@@ -316,6 +347,12 @@ let st = null;
 let pinKey = '';
 
 function main() {
+    if (!isJDRequest(url)) {
+        log('SKIP non-JD request:', url.substring(0, 80));
+        $done({});
+        return;
+    }
+
     const map = collectFields();
 
     const ptPinRaw = findVal(map, ['pt_pin'], v => !!v);
@@ -338,12 +375,14 @@ function main() {
     const now = Date.now();
     st = loadState();
     if (!st) {
-        st = { act: now, waitNotified: {}, orphan: null, accts: {} };
+        st = { act: now, waitNotified: {}, syncNotified: {}, orphan: null, accts: {} };
     } else {
         if (!st.waitNotified || typeof st.waitNotified !== 'object') st.waitNotified = {};
+        if (!st.syncNotified || typeof st.syncNotified !== 'object') st.syncNotified = {};
         const isNewSession = now - (st.act || 0) > SESSION_GAP_MS;
         if (isNewSession) {
             st.waitNotified = {};
+            st.syncNotified = {};
             Object.keys(st.accts || {}).forEach(k => { st.accts[k].synced = false; });
             log('=== NEW SESSION，设备信息缓存保留 ===');
         }
@@ -365,6 +404,7 @@ function main() {
     pinKey = safeDecode(pinRaw);
     let a = st.accts[pinKey];
     if (!a) a = st.accts[pinKey] = newAccount();
+    if (!a.ckPin) a.ckPin = pinKey;
 
     if (!a.wskey && st.orphan && st.orphan.wskey && now - (st.orphan.t || 0) < ORPHAN_TTL_MS) {
         a.wskey = st.orphan.wskey;
@@ -404,12 +444,6 @@ function main() {
         return;
     }
 
-    if (a.synced) {
-        log('Already synced this session for', pinKey);
-        $done({});
-        return;
-    }
-
     if (now - (a.lastTry || 0) < RETRY_GAP_MS) {
         log('Retry throttle for', pinKey);
         $done({});
@@ -424,9 +458,12 @@ function main() {
         { name: 'JD_COOKIE', value: buildCookie(a) }
     ];
 
+    const syncStart = Date.now();
+    const fields = cookieFieldNames(a);
+    const fieldCount = fields.length;
     log('BOTH captured. Syncing full cookie:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
-    notify('SYNC_GO#' + pinKey, '⏳ 开始同步到青龙', '账号: ' + pinKey,
-        '已抓取 WSKEY + 完整 Cookie，正在写入青龙');
+    syncNotifyOnce('SYNC_GO', '⏳ 开始同步到青龙', '账号: ' + pinKey,
+        '已抓取 WSKEY + 完整 Cookie（' + fieldCount + ' 个字段），正在写入青龙…');
 
     getToken(function (token) {
         if (!token) return;
@@ -541,17 +578,23 @@ function main() {
     }
 
     function finish(success, detail) {
+        const elapsed = Math.max(1, Math.round((Date.now() - syncStart) / 1000));
         const cur = loadState() || st;
         const acc = cur.accts[pinKey];
-        if (success && acc) acc.synced = true;
+        if (success && acc) {
+            acc.synced = true;
+        }
         cur.act = Date.now();
         saveState(cur);
 
         if (success) {
-            notify('SYNC_OK#' + pinKey, '✅ 同步成功', '账号: ' + pinKey, detail);
+            syncNotifyOnce('SYNC_OK', '✅ 同步完成',
+                '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
+                detail + '\n字段：' + cookieFieldNames(a).join('、'));
         } else {
-            notify('SYNC_FAIL#' + pinKey, '⚠️ 同步失败', '账号: ' + pinKey,
-                detail + '\n稍后自动重试');
+            syncNotifyOnce('SYNC_FAIL', '⚠️ 同步未完成',
+                '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
+                detail + '\n稍后重新打开京东 App 会再试一次。');
         }
         $done({});
     }
