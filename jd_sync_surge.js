@@ -210,14 +210,23 @@ function extractDevice(map) {
     let openudid = findVal(map, ['openudid'], validHex);
     if (!openudid) openudid = uuid;
 
+    let d_brand = findBrand(map);
+    let osVersion = findVal(map, ['osVersion', 'osversion'], validOS);
+    // UA 兜底推导：即使拿不到请求体，也能从 UA 推出品牌与系统版本
+    if (!d_brand && ua && ua.indexOf('jdapp;iPhone;') === 0) d_brand = 'iPhone';
+    if (!osVersion && ua) {
+        const m = ua.match(/CPU iPhone OS (\d+(?:_\d+)+) like Mac OS X/);
+        if (m) osVersion = m[1].replace(/_/g, '.');
+    }
+
     return {
         ua: ua,
         uuid: uuid,
         openudid: openudid,
         eid: findVal(map, ['x-api-eid-token'], validEid),
-        d_brand: findBrand(map),
+        d_brand: d_brand,
         d_model: findVal(map, ['d_model'], validModel),
-        osVersion: findVal(map, ['osVersion', 'osversion'], validOS),
+        osVersion: osVersion,
         build: build,
         clientVersion: clientVersion,
         screen: findVal(map, ['screen'], validScreen),
@@ -320,11 +329,19 @@ function newAccount() {
     };
 }
 
+const WAIT_THROTTLE_MS = 10 * 60 * 1000;   // 等待类通知：同一账号同一类型 10 分钟最多弹一次
+
 function waitNotify(type, pinKey, title, subtitle, body) {
-    if (!st.waitNotified[type]) {
-        st.waitNotified[type] = true;
-        notify(type + '#' + pinKey, title, subtitle, body);
+    // 按时间节流而非按会话，避免反复刷屏
+    if (!st.waitTs || typeof st.waitTs !== 'object') st.waitTs = {};
+    const nowMs = Date.now();
+    if (st.waitTs[type] && nowMs - st.waitTs[type] < WAIT_THROTTLE_MS) {
+        log('WAIT skip (throttle):', type);
+        return;
     }
+    st.waitTs[type] = nowMs;
+    saveState(st);
+    notify(type + '#' + pinKey, title, subtitle, body, true);
 }
 
 function syncNotifyOnce(type, title, subtitle, body) {
@@ -433,13 +450,15 @@ function main() {
     if (!st.accts) st.accts = {};
     if (st.hbNotified === undefined) st.hbNotified = false;
 
-    // 心跳：每轮会话第一条有效京东请求弹一次（仅 DEBUG 模式），用于确认脚本确实在运行
-    if (DEBUG && !st.hbNotified) {
-        st.hbNotified = true;
-        notify('HEARTBEAT#' + (safeDecode(pinRaw) || 'JD'), '📡 JD同步脚本运行中',
-            '已捕获京东请求',
-            '脚本正常工作中，抓齐字段后自动同步');
-        saveState(st);
+    // 心跳：每 10 分钟最多弹一次（仅 DEBUG 模式），用于确认脚本确实在运行
+    if (DEBUG) {
+        if (!st.hbTs || now - st.hbTs >= WAIT_THROTTLE_MS) {
+            st.hbTs = now;
+            saveState(st);
+            notify('HEARTBEAT#' + (safeDecode(pinRaw) || 'JD'), '📡 JD同步脚本运行中',
+                '已捕获京东请求',
+                '脚本正常工作中，抓齐字段后自动同步', true);
+        }
     }
 
     if (!pinRaw) {
@@ -484,7 +503,10 @@ function main() {
 
     if (missing.length) {
         waitNotify('WAIT_DEV', pinKey, '⌛ 仍在等待设备信息', '账号: ' + pinKey,
-            '缺少: ' + missing.join('、') + '；继续浏览京东 App 后自动同步');
+            '缺少: ' + missing.join('、') + '\n' +
+            '修复：① Surge 脚本匹配规则改为 ^https?://([\\w-]+\\.)*jd\\.com/（必须覆盖 sh.jd.com 与 api.m.jd.com）\n' +
+            '② 脚本设置里开启 requires-body（请求体）\n' +
+            '③ 完全退出京东 App 后重新打开（冷启动会带上完整设备参数）');
         $done({});
         return;
     }
