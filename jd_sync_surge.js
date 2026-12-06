@@ -65,17 +65,15 @@ function notifyOnce(type, title, subtitle, body) {
     log('NOTIFY:', type, '|', title, '|', subtitle || '');
 }
 
-// "缺字段"提示：按账号 + 缺失集合去重，10 分钟内不重复弹
+// "缺字段"提示：每个账号在同一轮会话里只弹一次。
+// 设备字段是跨请求逐步补齐的，中途缺失集合会不断变化（8项→3项→2项）；
+// 若按缺失集合去重会连弹多次，刷屏。改为会话内一次：首次发现缺字段时弹一次，
+// 后续补齐过程静默，凑齐后正常同步。
 function notifyMissing(pinKey, missingLabels) {
-    const key = 'JD_MISS#' + pinKey;
-    const sig = missingLabels.join(',');
-    const obj = (() => { try { return JSON.parse(S.get(key) || '{}'); } catch { return {}; } })();
-    const now = Date.now();
-    if (obj.sig === sig && now - (obj.t || 0) < MISS_NOTIFY_GAP_MS) {
-        log('MISS skip (same missing set, throttled):', pinKey);
-        return;
-    }
-    S.set(key, JSON.stringify({ sig: sig, t: now }));
+    if (!st.missNotified || typeof st.missNotified !== 'object') st.missNotified = {};
+    if (st.missNotified[pinKey]) { log('MISS skip (session once):', pinKey); return; }
+    st.missNotified[pinKey] = true;
+    saveState(st);
     $notification.post(
         '⚠️ 抓包不全，已跳过',
         '账号: ' + pinKey,
@@ -372,6 +370,7 @@ function main() {
         const newSession = now - (st.act || 0) > SESSION_GAP_MS;
         if (newSession) {
             st.notified = {};
+            st.missNotified = {};
             Object.keys(st.accs).forEach(k => { st.accs[k].synced = false; });
             log('=== NEW SESSION ===');
         }
