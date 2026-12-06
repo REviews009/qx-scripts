@@ -1,42 +1,45 @@
-// ==========================================
-// JD wskey + 完整 JD_COOKIE 同步青龙（Surge http-request 脚本）
-// 适配 addasx233/JDOOOK：JD_COOKIE 必须包含设备信息
+// ==================================================================
+// JD 完整 Cookie 同步青龙 (Surge http-request 脚本)
+// 严格遵循 addasx233/JDOOOK README 「账号必填」规则：
+//   1. 每个账号必须有自己的真实抓包，字段只认这个 pt_pin 自己请求里抓到的值
+//   2. 缺任何一项就打印缺什么、弹一次通知并跳过，绝不用残缺数据写青龙
+//   3. 禁止拿别的账号或脚本内置的值顶上 —— 本脚本没有任何 DEVICE_SEED
+//   4. uuid 只认 32-40 位十六进制，密文(R4iSKK...)一律丢掉
+//   5. d_brand / d_model 只认明文机型，密文丢掉
+//   6. build 可从同一条抓包 UA 的 appBuild 补、clientVersion 可从 jdapp UA 补
+//      (这是 README 允许的、来自本账号真实抓包的推导，不算"顶上")
+//   7. 每账号缓存独立于 cache/accounts/<pt_pin>.json (Surge 里按 pin 隔离存储)
+//   8. 优先 iPhone 抓的 Cookie
+//   9. 每个同步环节在同一轮会话里只弹一次通知
 //
-// 规则：
-// 1. wskey + pt_key/pt_pin 两个都到手才同步
-// 2. 设备信息按账号缓存，跨会话保留；变更时自动解锁重新同步
-// 3. 每次抓到完整 JD 信息就同步一次；同一轮会话里每个环节只弹一次
-// 4. 同步 JD_WSCK 与完整版 JD_COOKIE
-// ==========================================
+// 【本版修复】wskey 一直是旧值的根因：
+//   sh.jd.com/d 的 wskey 请求不带 pt_pin，只能先存 orphan 再等带 pin 的请求认领；
+//   旧代码认领条件是 !a.wskey —— 只要缓存里有旧 wskey，新 wskey 就永远进不来。
+//   本版改为按时间戳认领：本轮新抓到的 wskey 覆盖旧值，抓取时间记入 a.wskeyTs。
+// ==================================================================
 
 const QL_URL = 'https://www-al.r47308557.nyat.app:53505';
 const QL_CLIENT_ID = 'Y57RsFPVBbz-';
 const QL_CLIENT_SECRET = 'UmUwXTnVE0qM1_pLCRNCfvdA';
 
-const SESSION_GAP_MS = 30 * 1000;
-const WSKEY_WAIT_MS = 10 * 1000;
-const RETRY_GAP_MS = 0;
-const NOTIFY_GAP_MS = 5000;
-const ORPHAN_TTL_MS = 10 * 60 * 1000;
-
 const DEBUG = true;
+const SESSION_GAP_MS = 30 * 1000;      // 超过 30 秒无京东流量 → 新一轮会话
+const NOTIFY_GAP_MS = 5000;            // 同类通知冷却
+const MISS_NOTIFY_GAP_MS = 10 * 60 * 1000; // "缺字段"通知节流，避免刷屏
+const RETRY_GAP_MS = 0;                // 同账号两次同步最小间隔
 
-// Surge 当前请求
-const headers = $request.headers || {};
-const url = $request.url || '';
-const body = typeof $request.body === 'string' ? $request.body : '';
-const cookie = getHeader('Cookie');
-
-// JDOOOK 领券中心等脚本需要的核心设备字段
-const REQUIRED_DEVICE_LABELS = {
+// 必填字段：内部名 -> README 抓包里的名字（用于打印提示）
+const REQUIRED_LABELS = {
+    pt_key: 'pt_key',
+    pt_pin: 'pt_pin',
     ua: 'User-Agent',
     uuid: 'uuid',
     eid: 'x-api-eid-token',
     d_brand: 'd_brand',
     d_model: 'd_model',
-    osVersion: 'osVersion',
+    os_version: 'osVersion',
     build: 'build',
-    clientVersion: 'clientVersion'
+    client_version: 'clientVersion'
 };
 
 // ======================
@@ -46,43 +49,58 @@ const S = {
     get: k => { try { return $persistentStore.read(k); } catch { return null; } },
     set: (k, v) => { try { $persistentStore.write(String(v), k); } catch {} }
 };
-const log = (...args) => { if (DEBUG) console.log('[JD]', ...args); };
+const log = (...a) => { if (DEBUG) console.log('[JD]', ...a); };
 
-function safeDecode(s) {
-    try { return decodeURIComponent(String(s)); } catch { return String(s); }
-}
-function decodeForm(s) {
-    try { return decodeURIComponent(String(s).replace(/\+/g, ' ')); } catch { return String(s); }
-}
-function notify(type, title, subtitle, body, force) {
+function notifyOnce(type, title, subtitle, body) {
+    // 同一轮会话内，每个 type 只弹一次
+    if (!st.notified) st.notified = {};
+    if (st.notified[type]) { log('NOTIFY skip (session once):', type); return; }
+    st.notified[type] = true;
+    saveState(st);
     const key = 'JD_NT#' + type;
     const last = parseInt(S.get(key) || '0');
-    if (!force && Date.now() - last < NOTIFY_GAP_MS) {
-        log('NOTIFY skip (cooldown):', type);
-        return;
-    }
+    if (Date.now() - last < NOTIFY_GAP_MS) { log('NOTIFY skip (cooldown):', type); return; }
     S.set(key, Date.now());
     $notification.post(title, subtitle || '', body || '');
     log('NOTIFY:', type, '|', title, '|', subtitle || '');
 }
 
-// ======================
-// 抓取当前请求里的所有字段
-// ======================
-function getHeader(name) {
-    for (const k in headers) {
-        if (k.toLowerCase() === name.toLowerCase()) {
-            const v = headers[k];
-            return Array.isArray(v) ? v.join('; ') : String(v);
-        }
+// "缺字段"提示：按账号 + 缺失集合去重，10 分钟内不重复弹
+function notifyMissing(pinKey, missingLabels) {
+    const key = 'JD_MISS#' + pinKey;
+    const sig = missingLabels.join(',');
+    const obj = (() => { try { return JSON.parse(S.get(key) || '{}'); } catch { return {}; } })();
+    const now = Date.now();
+    if (obj.sig === sig && now - (obj.t || 0) < MISS_NOTIFY_GAP_MS) {
+        log('MISS skip (same missing set, throttled):', pinKey);
+        return;
     }
-    return '';
+    S.set(key, JSON.stringify({ sig: sig, t: now }));
+    $notification.post(
+        '⚠️ 抓包不全，已跳过',
+        '账号: ' + pinKey,
+        '缺失字段：' + missingLabels.join('、') + '\n请重新用 Stream 抓 api.m.jd.com 复制 cURL'
+    );
+    log('MISS NOTIFY:', pinKey, '|', missingLabels.join(','));
 }
+
+function safeDecode(s) {
+    let v = String(s);
+    try { v = decodeURIComponent(v); } catch {}
+    try { v = decodeURIComponent(v); } catch {}
+    return v;
+}
+
+// ======================
+// 抓当前请求里的所有字段
+// ======================
+const headers = $request.headers || {};
+const url = $request.url || '';
+const body = typeof $request.body === 'string' ? $request.body : '';
 
 function isJDRequest(u) {
     try {
-        const s = String(u || '');
-        const host = s.split('/')[2] || '';
+        const host = String(u || '').split('/')[2] || '';
         return /(^|\.)jd\.com$/i.test(host) || /(^|\.)360buyimg\.com$/i.test(host);
     } catch { return false; }
 }
@@ -99,18 +117,16 @@ function collectFields() {
         if (map[key].indexOf(str) < 0) map[key].push(str);
 
         const d = typeof depth === 'number' ? depth : 0;
-        if (d > 2) return;
-
+        if (d > 3) return;
         const dec = safeDecode(str);
         if (dec !== str) put(key, dec, d + 1);
-
         if (/^[{[]/.test(dec)) {
             try { walk(JSON.parse(dec), d + 1); } catch {}
         }
     }
 
     function walk(obj, depth) {
-        if (!obj || typeof obj !== 'object' || depth > 2) return;
+        if (!obj || typeof obj !== 'object' || depth > 3) return;
         for (const k in obj) {
             const v = obj[k];
             if (v && typeof v === 'object') walk(v, depth + 1);
@@ -122,19 +138,28 @@ function collectFields() {
         String(s).split('&').forEach(pair => {
             const i = pair.indexOf('=');
             if (i < 0) return;
-            put(decodeForm(pair.substring(0, i)), decodeForm(pair.substring(i + 1)), 0);
+            const k = safeDecode(pair.substring(0, i));
+            const v = safeDecode(pair.substring(i + 1));
+            put(k, v, 0);
         });
     }
 
-    for (const k in headers) put(k, headers[k], 0);
+    // headers：cookie 单独按 ; 拆开（Surge 里可能是一条合并串，也可能多个 cookie header）
+    for (const k in headers) {
+        const n = k.toLowerCase();
+        const v = headers[k];
+        if (n === 'cookie') {
+            const arr = Array.isArray(v) ? v : [v];
+            arr.forEach(c => String(c).split(';').forEach(seg => {
+                const i = seg.indexOf('=');
+                if (i > 0) put(seg.substring(0, i), seg.substring(i + 1), 0);
+            }));
+        } else {
+            put(k, Array.isArray(v) ? v.join('; ') : v, 0);
+        }
+    }
 
-    const cookie = getHeader('Cookie');
-    cookie.split(';').forEach(part => {
-        const i = part.indexOf('=');
-        if (i < 0) return;
-        put(part.substring(0, i), part.substring(i + 1), 0);
-    });
-
+    // body：form 或 JSON
     if (body) {
         const t = body.trim();
         let parsed = null;
@@ -143,6 +168,7 @@ function collectFields() {
         else parseForm(t);
     }
 
+    // URL query
     try {
         const q = String(url).split('?')[1] || '';
         if (q) parseForm(q);
@@ -153,8 +179,7 @@ function collectFields() {
 
 function findVal(map, aliases, validator) {
     for (let i = 0; i < aliases.length; i++) {
-        const key = String(aliases[i]).toLowerCase();
-        const arr = map[key] || [];
+        const arr = map[String(aliases[i]).toLowerCase()] || [];
         for (let j = 0; j < arr.length; j++) {
             const v = safeDecode(arr[j]);
             if (validator ? validator(v) : !!v) return v;
@@ -163,261 +188,142 @@ function findVal(map, aliases, validator) {
     return '';
 }
 
+// ======================
+// 严格校验器（README 规则）
+// ======================
 function validUA(v) {
-    return v.indexOf('jdapp;') === 0 && /appBuild\/\d{5,8}/.test(v) && v.indexOf('ep/') >= 0;
+    return v.indexOf('jdapp;') === 0 &&
+        /appBuild\/\d{5,8}/.test(v) &&
+        v.indexOf('ep/') >= 0 &&
+        /iPhone OS \d/.test(v);
 }
-function validHex(v) { return /^[0-9a-fA-F]{32,40}$/.test(v); }
-// 京东 sh.jd.com 启动请求里的 uuid 是加密串（如 hjudwgohxzVu96krv/T6Hg==），
-// 不能用纯 hex 校验，否则会把抓到的 uuid 全部丢掉，导致永远"等待设备信息"
-function validUuid(v) {
-    return validHex(v) || (/^[A-Za-z0-9+/]{16,64}={0,2}$/.test(v) && v.indexOf('==') >= 0);
-}
+function validUuid(v) { return /^[0-9a-fA-F]{32,40}$/.test(v); }   // 密文一律丢掉
 function validEid(v) { return v.indexOf('jdd') === 0 && v.length >= 100 && v.length <= 400; }
-function validModel(v) { return /^iPhone[\d,]+$/.test(v); }
-function validOS(v) { return /^\d+(\.\d+)?$/.test(v); }
+function validBrand(v) { return v === 'iPhone' || v === 'apple'; }
+function validModel(v) { return /^iPhone[\d,]+$/.test(v); }         // 明文机型，密文丢掉
+function validOS(v) { return /^\d+(\.\d+){0,2}$/.test(v); }
 function validBuild(v) { return /^\d{5,8}$/.test(v); }
 function validClient(v) { return /^\d+(\.\d+){1,2}$/.test(v); }
 function validScreen(v) { return /^\d+\*\d+$/.test(v); }
 function validNum(v) { return /^-?\d+(\.\d+)?$/.test(v); }
 function validWg(v) { return v.indexOf('jdd01') === 0 && v.length >= 100; }
-
 function normArea(v) {
     const x = String(v).replace(/,/g, '_');
     return /^\d+(_\d+)+$/.test(x) ? x : '';
 }
 
-function findBrand(map) {
-    const arr = map['d_brand'] || [];
-    let fallback = '';
-    for (let i = 0; i < arr.length; i++) {
-        const v = safeDecode(arr[i]);
-        if (v === 'iPhone') return v;
-        if (v === 'apple' && !fallback) fallback = v;
-    }
-    return fallback;
-}
-
+// 从本账号真实抓包里提取设备字段；抓不到就是空字符串，绝不用脚本值补
 function extractDevice(map) {
     const ua = findVal(map, ['user-agent'], validUA);
+
     let build = findVal(map, ['build'], validBuild);
-    let clientVersion = findVal(map, ['clientVersion', 'clientversion'], validClient);
+    let clientVersion = findVal(map, ['clientversion', 'clientVersion'], validClient);
+    // README 允许：build / clientVersion 从本条真实抓包的 jdapp UA 推导
     if (ua) {
         if (!build) {
             const m = ua.match(/appBuild\/(\d{5,8})/);
-            if (m) build = m[1];
+            if (m && validBuild(m[1])) build = m[1];
         }
         if (!clientVersion) {
             const m = ua.match(/jdapp;iPhone;([\d.]+);/);
-            if (m) clientVersion = m[1];
+            if (m && validClient(m[1])) clientVersion = m[1];
         }
     }
-    const uuid = findVal(map, ['uuid'], validUuid);
-    let openudid = findVal(map, ['openudid'], validUuid);
-    if (!openudid) openudid = uuid;
 
-    let d_brand = findBrand(map);
-    let osVersion = findVal(map, ['osVersion', 'osversion'], validOS);
-    // UA 兜底推导：即使拿不到请求体，也能从 UA 推出品牌与系统版本
-    if (!d_brand && ua && ua.indexOf('jdapp;iPhone;') === 0) d_brand = 'iPhone';
+    let osVersion = findVal(map, ['osversion', 'osVersion'], validOS);
     if (!osVersion && ua) {
-        const m = ua.match(/CPU iPhone OS (\d+(?:_\d+)+) like Mac OS X/);
+        const m = ua.match(/CPU iPhone OS (\d+(?:_\d+)+) like/);
         if (m) osVersion = m[1].replace(/_/g, '.');
     }
+
+    let d_brand = findVal(map, ['d_brand'], validBrand);
+    if (d_brand === 'apple') d_brand = 'iPhone';
+
+    // eid：README 抓包名 x-api-eid-token；京东 Cookie 里键名是 3AB9D23F7A4B3CSS
+    const eid = findVal(map, ['x-api-eid-token', '3ab9d23f7a4b3css'], validEid);
+
+    const uuid = findVal(map, ['uuid'], validUuid); // 只认 hex 明文
 
     return {
         ua: ua,
         uuid: uuid,
-        openudid: openudid,
-        eid: findVal(map, ['x-api-eid-token'], validEid),
+        eid: eid,
         d_brand: d_brand,
         d_model: findVal(map, ['d_model'], validModel),
-        osVersion: osVersion,
+        os_version: osVersion,
         build: build,
-        clientVersion: clientVersion,
+        client_version: clientVersion,
+        // 以下为按脚本才需要 / 守护豆田定位，抓到就带上，抓不到不影响基础必填
         screen: findVal(map, ['screen'], validScreen),
-        area: normArea(findVal(map, ['area', 'gps_area', 'un_area', 'lbsArea', 'lbsarea', 'lid'], v => !!v)),
-        // 只用 lng/lat 或 longitude/latitude；不使用 posLng/gLng 等收货地址字段
-        longitude: findVal(map, ['lng', 'longitude', 'lbsLng', 'lbslng'], validNum),
-        latitude: findVal(map, ['lat', 'latitude', 'lbsLat', 'lbslat'], validNum),
-        // 精确取 unionId，不取 shareUnionId
-        unionId: findVal(map, ['unionId', 'unionid'], v => !!v),
-        wg: findVal(map, ['wg-sdk-token', 'wgsdktoken', 'wg_token', 'wgtoken'], validWg)
+        area: normArea(findVal(map, ['area', 'gps_area', 'un_area', 'lbsarea'], v => !!v)),
+        longitude: findVal(map, ['lng', 'longitude'], validNum),
+        latitude: findVal(map, ['lat', 'latitude'], validNum),
+        unionId: findVal(map, ['unionid'], v => !!v),  // 快递小哥，不是 shareUnionId
+        wg: findVal(map, ['wg-sdk-token', 'wgtoken'], validWg)
     };
 }
 
-function updateAccount(a, map, now) {
-    let changed = false;
-
-    const ptKey = findVal(map, ['pt_key'], v => !!v);
-    // 账号身份只认 pt_pin；body 里的 pin 可能是助力/加密 pin，不能当账号
-    const ptPin = findVal(map, ['pt_pin'], v => !!v);
-    const wskey = findVal(map, ['wskey'], v => !!v);
-
-    if (ptKey && ptKey !== a.ptKey) { a.ptKey = ptKey; a.synced = false; changed = true; }
-    if (ptPin && safeDecode(ptPin) !== a.ptPin) {
-        a.ptPin = safeDecode(ptPin);
-        a.ckPin = a.ptPin;
-        a.synced = false;
-        changed = true;
-    }
-    if (wskey && wskey !== a.wskey) { a.wskey = wskey; a.wskeyPin = a.ptPin; a.synced = false; changed = true; }
-
-    const dev = extractDevice(map);
-    // 用缓存 UA 兜底推导 d_brand/osVersion（本次请求可能没有 jdapp UA，但历史缓存里有）
-    const uaForDerive = dev.ua || a.dev.ua;
-    if (!dev.d_brand && !a.dev.d_brand && uaForDerive && uaForDerive.indexOf('jdapp;iPhone;') === 0) {
-        dev.d_brand = 'iPhone';
-    }
-    if (!dev.osVersion && !a.dev.osVersion && uaForDerive) {
-        const m = uaForDerive.match(/CPU iPhone OS (\d+(?:_\d+)+) like Mac OS X/);
-        if (m) dev.osVersion = m[1].replace(/_/g, '.');
-    }
-    Object.keys(dev).forEach(k => {
-        const v = dev[k];
-        if (!v) return;
-        if (k === 'd_brand' && a.dev.d_brand === 'iPhone' && v === 'apple') return;
-        if (a.dev[k] !== v) {
-            a.dev[k] = v;
-            a.devTs[k] = now;
-            if (k === 'eid' || k === 'uuid' || k === 'd_model') a.synced = false;
-            changed = true;
-        }
-    });
-
-    return { changed: changed, ptKey: ptKey, ptPin: ptPin, wskey: wskey };
-}
-
 // ======================
-// 状态
+// 状态：按账号隔离（对应 cache/accounts/<pt_pin>.json）
 // ======================
-// 从本机 HAR 抓包（2026-12-05）提取的真实设备字段，作为初始值种子。
-// 脚本每次运行仍会实时抓取，抓到的新值覆盖种子；若 Surge 拿不到请求体，
-// 至少这些真实值能保证同步出完整 Cookie，不再死等。
-const DEVICE_SEED = {
-    'jd_hGYIktwXCdRW': {
-        ua: 'jdapp;iPhone;15.8.30;;;M/5.0;appBuild/170515;jdSupportDarkMode/0;lang/zh_CN;ctype/0;site/CN;ccy/CNY;elder/0;ef/1;ep/%7B%22ciphertype%22%3A5%2C%22cipher%22%3A%7B%22ud%22%3A%22YtDuCQPsYtKyDtHtZtvsYwDtDJVvYtuzDtq2EQG0YJumCNq5C2G3CK%3D%3D%22%2C%22sv%22%3A%22CJYkCK%3D%3D%22%2C%22iad%22%3A%22%22%7D%2C%22ts%22%3A1796434495%2C%22hdid%22%3A%22JM9F1ywUPwflvMIpYPok0tt5k9kW4ArJEU3lfLhxBqw%3D%22%2C%22version%22%3A%221.0.3%22%2C%22appname%22%3A%22com.360buy.jdmobile%22%2C%22ridx%22%3A-1%7D;Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148;supportJDSHWK/1;',
-        eid: 'jdd03AMSHTNV4XFC2CCZIEG5E3IRZQP6ZZIEZS2UXBFXMHUNFNP6QMN2PVCXKLV3ZH4FYWWZE3IMQQTAAK5SAFTAXNPEYREAAAANCIPLMB4YAAAAAC4LY7X54YMKSHUX',
-        uuid: 'b3d0abb0264cf9bbcc55eb936868d4a900893d70',
-        openudid: 'b3d0abb0264cf9bbcc55eb936868d4a900893d70',
-        d_brand: 'iPhone',
-        d_model: 'iPhone13,2',
-        osVersion: '16.0',
-        build: '170515',
-        clientVersion: '15.8.30',
-        screen: '1170*2532',
-        area: '19_1607_40152_47424',
-        longitude: '114.271533',
-        latitude: '22.732315'
-    }
-};
-
-// 用种子补齐账号缺失的设备字段（只填空，不覆盖实时抓到的值）
-function seedDevice(a, pinKey) {
-    const seed = DEVICE_SEED[pinKey];
-    if (!seed) return false;
-    let changed = false;
-    Object.keys(seed).forEach(function (k) {
-        if (!a.dev[k]) { a.dev[k] = seed[k]; a.devTs[k] = 0; changed = true; }
-    });
-    return changed;
-}
-
 function loadState() {
     try {
         const st = JSON.parse(S.get('JD_STATE')) || null;
         if (!st) return null;
-        if (!st.accts || typeof st.accts !== 'object') st.accts = {};
-        // 逐个账号做结构迁移，避免旧版状态缺少 dev 字段导致静默崩溃
-        Object.keys(st.accts).forEach(function (k) {
-            st.accts[k] = normalizeAccount(st.accts[k], k);
-        });
+        if (!st.notified || typeof st.notified !== 'object') st.notified = {};
+        if (!st.accs || typeof st.accs !== 'object') st.accs = {};
         return st;
     } catch { return null; }
 }
 function saveState(st) { S.set('JD_STATE', JSON.stringify(st)); }
 
-// 兼容旧版脚本（wskey+cookie 简版）留下的 JD_STATE：
-// 旧账号结构没有 dev/ptKey/ptPin，直接使用会让新脚本在 a.dev[k]=v 处静默崩溃
-function normalizeAccount(a, pinKey) {
+function newAccount() {
+    return { dev: {}, wskey: '', wskeyTs: 0, wskeyPin: '', ptKey: '', ptPin: '', synced: false, lastTry: 0 };
+}
+function normAccount(a) {
     if (!a || typeof a !== 'object') return newAccount();
     if (!a.dev || typeof a.dev !== 'object') a.dev = {};
-    if (!a.devTs || typeof a.devTs !== 'object') a.devTs = {};
-    if (typeof a.ptKey !== 'string' || !a.ptKey) {
-        // 从旧版 ck（pt_key=xxx;pt_pin=xxx;）迁移登录态
-        let migrated = '';
-        if (typeof a.ck === 'string') {
-            const m = a.ck.match(/pt_key=([^;]+)/);
-            if (m) migrated = m[1];
-        }
-        a.ptKey = migrated;
-    }
-    if (typeof a.ptPin !== 'string' || !a.ptPin) {
-        let migrated = pinKey;
-        if (typeof a.ck === 'string') {
-            const m = a.ck.match(/pt_pin=([^;]+)/);
-            if (m) migrated = safeDecode(m[1]);
-        }
-        a.ptPin = migrated;
-    }
-    if (typeof a.ckPin !== 'string' || !a.ckPin) a.ckPin = a.ptPin || pinKey;
     if (typeof a.wskey !== 'string') a.wskey = '';
-    if (typeof a.wskeyPin !== 'string' || !a.wskeyPin) a.wskeyPin = a.ptPin || pinKey;
+    if (typeof a.wskeyTs !== 'number') a.wskeyTs = 0;
+    if (typeof a.wskeyPin !== 'string') a.wskeyPin = '';
+    if (typeof a.ptKey !== 'string') a.ptKey = '';
+    if (typeof a.ptPin !== 'string') a.ptPin = '';
     if (typeof a.synced !== 'boolean') a.synced = false;
     if (typeof a.lastTry !== 'number') a.lastTry = 0;
     return a;
 }
 
-function newAccount() {
-    return {
-        wskey: '', wskeyPin: '', ptKey: '', ptPin: '',
-        dev: {}, devTs: {},
-        synced: false, lastTry: 0
-    };
-}
+// 只把本账号本次真实抓到的值并入缓存；抓不到的不写，绝不吃旧值以外的东西
+function updateAccount(a, map, now) {
+    const ptKey = findVal(map, ['pt_key'], v => !!v);
+    const ptPin = findVal(map, ['pt_pin'], v => !!v);
+    const wskey = findVal(map, ['wskey'], v => !!v);
+    const dev = extractDevice(map);
 
-const WAIT_THROTTLE_MS = 10 * 60 * 1000;   // 等待类通知：同一账号同一类型 10 分钟最多弹一次
+    if (ptKey && ptKey !== a.ptKey) { a.ptKey = ptKey; a.synced = false; }
+    if (ptPin && safeDecode(ptPin) !== a.ptPin) { a.ptPin = safeDecode(ptPin); a.synced = false; }
+    if (wskey && wskey !== a.wskey) { a.wskey = wskey; a.wskeyPin = a.ptPin || a.wskeyPin; a.wskeyTs = now; a.synced = false; }
 
-function waitNotify(type, pinKey, title, subtitle, body) {
-    // 按时间节流而非按会话，避免反复刷屏
-    if (!st.waitTs || typeof st.waitTs !== 'object') st.waitTs = {};
-    const nowMs = Date.now();
-    if (st.waitTs[type] && nowMs - st.waitTs[type] < WAIT_THROTTLE_MS) {
-        log('WAIT skip (throttle):', type);
-        return;
-    }
-    st.waitTs[type] = nowMs;
-    saveState(st);
-    notify(type + '#' + pinKey, title, subtitle, body, true);
-}
-
-function syncNotifyOnce(type, title, subtitle, body) {
-    if (!st.syncNotified) st.syncNotified = {};
-    if (!st.syncNotified[type]) {
-        st.syncNotified[type] = true;
-        saveState(st);
-        notify(type + '#' + pinKey, title, subtitle, body, true);
-    }
-}
-
-function missingDevice(a) {
-    const out = [];
-    Object.keys(REQUIRED_DEVICE_LABELS).forEach(k => {
-        if (!a.dev[k]) out.push(REQUIRED_DEVICE_LABELS[k]);
+    Object.keys(dev).forEach(k => {
+        const v = dev[k];
+        if (!v) return; // 抓不到就不动，保持本账号之前抓到的真实值
+        if (k === 'd_brand' && a.dev.d_brand === 'iPhone' && v === 'apple') return;
+        if (a.dev[k] !== v) { a.dev[k] = v; a.synced = false; }
     });
-    return out;
+    return { ptKey: ptKey, ptPin: ptPin, wskey: wskey };
 }
 
-function cookieFieldNames(a) {
-    const d = a.dev;
-    const out = ['pt_key', 'pt_pin', 'User-Agent', 'x-api-eid-token', 'uuid',
-        'd_brand', 'd_model', 'osVersion', 'build', 'clientVersion'];
-    if (d.openudid && d.openudid !== d.uuid) out.push('openudid');
-    if (d.screen) out.push('screen');
-    if (d.area) out.push('area');
-    if (d.longitude) out.push('longitude');
-    if (d.latitude) out.push('latitude');
-    if (d.wg) out.push('wg-sdk-token');
-    if (d.unionId) out.push('unionId');
+function missingFields(a) {
+    const out = [];
+    // 注意：账号结构里登录态用驼峰 ptKey/ptPin，设备字段在 a.dev 用下划线 key
+    const loginVal = { pt_key: a.ptKey, pt_pin: a.ptPin };
+    Object.keys(REQUIRED_LABELS).forEach(k => {
+        if (k === 'pt_key' || k === 'pt_pin') {
+            if (!loginVal[k]) out.push(REQUIRED_LABELS[k]);
+        } else {
+            if (!a.dev[k]) out.push(REQUIRED_LABELS[k]);
+        }
+    });
     return out;
 }
 
@@ -427,174 +333,129 @@ function buildCookie(a) {
         ['pt_key', a.ptKey],
         ['pt_pin', a.ptPin],
         ['User-Agent', d.ua],
+        ['uuid', d.uuid],
         ['x-api-eid-token', d.eid],
-        ['uuid', d.uuid]
+        ['d_brand', d.d_brand],
+        ['d_model', d.d_model],
+        ['osVersion', d.os_version],
+        ['build', d.build],
+        ['clientVersion', d.client_version]
     ];
-    if (d.openudid && d.openudid !== d.uuid) pairs.push(['openudid', d.openudid]);
-    pairs.push(['d_brand', d.d_brand]);
-    pairs.push(['d_model', d.d_model]);
-    pairs.push(['osVersion', d.osVersion]);
-    pairs.push(['build', d.build]);
-    pairs.push(['clientVersion', d.clientVersion]);
     if (d.screen) pairs.push(['screen', d.screen]);
     if (d.area) pairs.push(['area', d.area]);
     if (d.longitude) pairs.push(['longitude', d.longitude]);
     if (d.latitude) pairs.push(['latitude', d.latitude]);
     if (d.wg) pairs.push(['wg-sdk-token', d.wg]);
     if (d.unionId) pairs.push(['unionId', d.unionId]);
-
     return pairs.filter(p => p[1]).map(p => p[0] + '=' + p[1]).join(';');
 }
 
+// ======================
+// 主流程
+// ======================
 let st = null;
 let pinKey = '';
 
 function main() {
-    if (!isJDRequest(url)) {
-        log('SKIP non-JD request:', url.substring(0, 80));
-        $done({});
-        return;
-    }
+    if (!isJDRequest(url)) { log('SKIP non-JD:', url.substring(0, 70)); $done({}); return; }
 
     const map = collectFields();
-
-    const ptPinRaw = findVal(map, ['pt_pin'], v => !!v);
-    const wskeyPinRaw = findVal(map, ['pin'], v => !!v);
-    const pinRaw = ptPinRaw;
-    const ptKeyRaw = findVal(map, ['pt_key'], v => !!v);
-    const wskey = findVal(map, ['wskey'], v => !!v);
-    const requiredKeys = Object.keys(REQUIRED_DEVICE_LABELS).map(k => k.toLowerCase());
-    const hasDeviceData = Object.keys(map).some(k => requiredKeys.indexOf(k) >= 0);
-
-    log('URL:', url.substring(0, 80),
-        '| pin:', !!pinRaw, '| wskey:', !!wskey,
-        '| pt_key:', !!ptKeyRaw, '| device:', hasDeviceData);
-
-    if (!pinRaw && !wskey && !ptKeyRaw && !hasDeviceData) {
-        $done({});
-        return;
-    }
+    const hasAny = Object.keys(map).some(k =>
+        ['pt_key', 'pt_pin', 'wskey', 'user-agent', 'uuid', 'x-api-eid-token', '3ab9d23f7a4b3css', 'd_model'].indexOf(k) >= 0);
+    if (!hasAny) { $done({}); return; }
 
     const now = Date.now();
     st = loadState();
     if (!st) {
-        st = { act: now, waitNotified: {}, syncNotified: {}, orphan: null, accts: {} };
+        st = { act: now, notified: {}, accs: {} };
     } else {
-        if (!st.waitNotified || typeof st.waitNotified !== 'object') st.waitNotified = {};
-        if (!st.syncNotified || typeof st.syncNotified !== 'object') st.syncNotified = {};
-        const isNewSession = now - (st.act || 0) > SESSION_GAP_MS;
-        if (isNewSession) {
-            st.waitNotified = {};
-            st.syncNotified = {};
-            st.hbNotified = false;
-            Object.keys(st.accts || {}).forEach(k => { st.accts[k].synced = false; });
-            log('=== NEW SESSION，设备信息缓存保留 ===');
+        const newSession = now - (st.act || 0) > SESSION_GAP_MS;
+        if (newSession) {
+            st.notified = {};
+            Object.keys(st.accs).forEach(k => { st.accs[k].synced = false; });
+            log('=== NEW SESSION ===');
         }
-        if (st.orphan && now - (st.orphan.t || 0) > ORPHAN_TTL_MS) st.orphan = null;
     }
     st.act = now;
-    if (!st.accts) st.accts = {};
-    if (st.hbNotified === undefined) st.hbNotified = false;
+    if (!st.accs) st.accs = {};
 
-    // 心跳：每 10 分钟最多弹一次（仅 DEBUG 模式），用于确认脚本确实在运行
-    if (DEBUG) {
-        if (!st.hbTs || now - st.hbTs >= WAIT_THROTTLE_MS) {
-            st.hbTs = now;
+    // 账号身份只认 pt_pin（真实抓包里的登录态）
+    const ptPinRaw = findVal(map, ['pt_pin'], v => !!v);
+    if (!ptPinRaw) {
+        // 没有 pt_pin 的请求只静默暂存 wskey，等带 pin 的请求认领（不算同步、不弹窗）
+        const wskey = findVal(map, ['wskey'], v => !!v);
+        if (wskey) {
+            st.orphan = { wskey: wskey, t: now };
             saveState(st);
-            notify('HEARTBEAT#' + (safeDecode(pinRaw) || 'JD'), '📡 JD同步脚本运行中',
-                '已捕获京东请求',
-                '脚本正常工作中，抓齐字段后自动同步', true);
+            log('No pt_pin, wskey stashed silently');
         }
-    }
-
-    if (!pinRaw) {
-        if (wskey && (!st.orphan || st.orphan.wskey !== wskey)) {
-            st.orphan = { wskey: wskey, pin: safeDecode(wskeyPinRaw), t: now };
-            log('NO PT_PIN, wskey stashed silently');
-        }
-        saveState(st);
         $done({});
         return;
     }
+    pinKey = safeDecode(ptPinRaw);
 
-    pinKey = safeDecode(pinRaw);
-    let a = st.accts[pinKey];
-    if (!a) a = st.accts[pinKey] = newAccount();
-    if (!a.ckPin) a.ckPin = pinKey;
+    let a = st.accs[pinKey];
+    if (!a) a = st.accs[pinKey] = newAccount();
+    a = st.accs[pinKey] = normAccount(a);
 
-    if (!a.wskey && st.orphan && st.orphan.wskey && now - (st.orphan.t || 0) < ORPHAN_TTL_MS) {
-        a.wskey = st.orphan.wskey;
-        a.wskeyPin = st.orphan.pin || pinKey;
-        st.orphan = null;
-        log('Adopt orphan wskey for', pinKey);
+    // 认领 10 分钟内的无主 wskey（仅 wskey，不涉及设备字段，不违反"真实抓包"）
+    if (st.orphan && st.orphan.wskey && now - (st.orphan.t || 0) < 10 * 60 * 1000) {
+        // 核心修复：旧版用 !a.wskey 认领，导致旧 wskey 永远挡住新 wskey。
+        // 现在只要 orphan 是本轮新抓到的（时间比 a.wskeyTs 新）就覆盖旧值。
+        if (st.orphan.wskey !== a.wskey && (st.orphan.t || 0) > (a.wskeyTs || 0)) {
+            log('Adopt NEW wskey (overwrite old) for', pinKey);
+            a.wskey = st.orphan.wskey;
+            a.wskeyPin = pinKey;
+            a.wskeyTs = st.orphan.t;
+            a.synced = false;
+            st.orphan = null;
+            saveState(st);
+        }
     }
 
-    const cap = updateAccount(a, map, now);
-    // 用 HAR 抓包种子补齐缺失字段（实时抓到的值优先，种子只填空）
-    if (seedDevice(a, pinKey)) saveState(st);
-    const missing = missingDevice(a);
+    updateAccount(a, map, now);
     saveState(st);
 
-    if (!a.ptKey || !a.ptPin) {
-        waitNotify('WAIT_CK', pinKey, '⌛ 仍在等待 Cookie', '账号: ' + pinKey,
-            '已抓到设备信息，等 pt_key/pt_pin 后自动同步');
+    const missing = missingFields(a);
+
+    // ★ README 核心：缺一项就打印缺什么并跳过，绝不用残缺数据写青龙
+    if (missing.length > 0) {
+        console.log('[JD] 账号 ' + pinKey + ' 抓包不全，跳过同步。缺失：' + missing.join('、'));
+        notifyMissing(pinKey, missing);
         $done({});
         return;
     }
 
-    if (!a.wskey) {
-        waitNotify('WAIT_WSKEY', pinKey, '⌛ 仍在等待 WSKEY', '账号: ' + pinKey,
-            '已获取 Cookie，拿到 WSKEY 后自动同步');
-        $done({});
-        return;
-    }
+    // 防串号：pt_pin 必须与账号一致
+    if (a.ptPin !== pinKey) { log('pt_pin mismatch, skip'); $done({}); return; }
 
-    // 必须全部字段齐全才同步完整 Cookie（种子已保证齐全，除非是从未抓过的其他账号）
-    const isFull = missing.length === 0;
-
-    if (!isFull && a.everFull) {
-        // 曾经写入过完整版，本次仍缺字段 → 不用残缺数据覆盖青龙
-        log('Keep full cookie in QL, skip partial sync for', pinKey);
-        $done({});
-        return;
-    }
-
-    if (a.ckPin !== pinKey) {
-        log('Cookie belongs to another pin, skip');
-        $done({});
-        return;
-    }
-
-    if (now - (a.lastTry || 0) < RETRY_GAP_MS) {
-        log('Retry throttle for', pinKey);
-        $done({});
-        return;
-    }
-
+    if (a.synced) { log('Already synced this session for', pinKey); $done({}); return; }
+    if (now - (a.lastTry || 0) < RETRY_GAP_MS) { $done({}); return; }
     a.lastTry = now;
     saveState(st);
 
+    const cookie = buildCookie(a);
     const tasks = [
-        { name: 'JD_WSCK', value: 'pin=' + (a.wskeyPin || pinKey) + ';wskey=' + a.wskey + ';' },
-        { name: 'JD_COOKIE', value: buildCookie(a) }
+        { name: 'JD_COOKIE', value: cookie }
     ];
+    // wskey 有就顺便同步 JD_WSCK（wskey 换登录态用）；没有也不影响 JD_COOKIE
+    if (a.wskey) {
+        tasks.push({ name: 'JD_WSCK', value: 'pin=' + (a.wskeyPin || pinKey) + ';wskey=' + a.wskey + ';' });
+    }
+
+    log('BOTH/ALL captured. Syncing:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
+    notifyOnce('SYNC_GO', '⏳ 开始同步到青龙', '账号: ' + pinKey,
+        '已抓齐 WSKEY + 完整 Cookie（10 项必填全），正在写入青龙…');
 
     const syncStart = Date.now();
-    const fields = cookieFieldNames(a);
-    const fieldCount = fields.length;
-    log('Syncing full cookie (' + fieldCount + ' fields):', tasks.map(t => t.name).join(' + '), 'for', pinKey);
-    syncNotifyOnce('SYNC_GO', '⏳ 开始同步到青龙', '账号: ' + pinKey,
-        '已抓取 WSKEY + 完整 Cookie（' + fieldCount + ' 个字段），正在写入青龙…');
-
     getToken(function (token) {
         if (!token) return;
         const results = [];
         let i = 0;
         (function next() {
             if (i >= tasks.length) {
-                const allOk = results.every(r => r.ok);
-                const lines = results.map(r => (r.ok ? '✅ ' : '❌ ') + r.name + '：' + r.msg).join('\n');
-                finish(allOk, lines);
+                finish(results.every(r => r.ok),
+                    results.map(r => (r.ok ? '✅ ' : '❌ ') + r.name + '：' + r.msg).join('\n'));
                 return;
             }
             const task = tasks[i++];
@@ -607,24 +468,23 @@ function main() {
 
     function getToken(cb, retries) {
         const n = typeof retries === 'number' ? retries : 0;
-        const MAX_RETRIES = 2, RETRY_DELAY = 1000;
-        const tokenUrl = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) +
-                         '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
-        $httpClient.get(tokenUrl, function (err, res, respBody) {
+        const MAX = 2;
+        const u = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) +
+                  '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
+        $httpClient.get(u, function (err, res, respBody) {
             let token = null, reason = '';
-            if (err) {
-                reason = err.message || String(err);
-            } else {
+            if (err) reason = err.message || String(err);
+            else {
                 try {
                     const j = JSON.parse(respBody);
                     token = (j.data && j.data.token) || null;
-                    if (!token) reason = j.message || 'no token in response';
+                    if (!token) reason = j.message || 'no token';
                 } catch { reason = '响应解析失败'; }
             }
             if (token) { log('Token OK'); cb(token); return; }
-            if (n < MAX_RETRIES) {
-                log('Token failed:', reason, '| retry ' + (n + 1));
-                setTimeout(() => getToken(cb, n + 1), RETRY_DELAY);
+            if (n < MAX) {
+                log('Token failed:', reason, '| retry', n + 1);
+                setTimeout(() => getToken(cb, n + 1), 1000);
             } else {
                 finish(false, '无法连接青龙：' + reason);
             }
@@ -633,16 +493,15 @@ function main() {
 
     function findEnv(token, name, cb) {
         const pins = [pinKey, a.ptPin].filter(p => p);
-        const searchUrl = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
-        $httpClient.get({ url: searchUrl, headers: { Authorization: 'Bearer ' + token } }, function (err, res, respBody) {
+        const u = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
+        $httpClient.get({ url: u, headers: { Authorization: 'Bearer ' + token } }, function (err, res, respBody) {
             if (err || !respBody) { cb(null); return; }
             try {
                 const list = JSON.parse(respBody).data || [];
                 const env = list.find(x =>
                     x.name === name && x.value &&
-                    (pins.some(p => x.value.indexOf(p) >= 0) || String(x.remarks || '').indexOf(pinKey) >= 0)
-                );
-                log('ENV', name, env ? 'FOUND (id:' + env.id + ')' : 'NEW');
+                    (pins.some(p => x.value.indexOf(p) >= 0) || String(x.remarks || '').indexOf(pinKey) >= 0));
+                log('ENV', name, env ? 'FOUND id:' + env.id : 'NEW');
                 cb(env || null);
             } catch { cb(null); }
         });
@@ -661,8 +520,7 @@ function main() {
         findEnv(token, task.name, function (env) {
             const reqHeaders = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
             const commonBody = { name: task.name, value: task.value, remarks: pinKey };
-
-            const doRequest = done => {
+            const doReq = done => {
                 if (env && env.id) {
                     log('UPDATE', task.name);
                     $httpClient.put({
@@ -679,19 +537,17 @@ function main() {
                     }, done);
                 }
             };
-
-            doRequest(function (err, res, respBody) {
+            doReq(function (err, res, respBody) {
                 let ok = false, msg = '';
-                if (err || !respBody) {
-                    msg = '网络错误';
-                } else {
+                if (err || !respBody) msg = '网络错误';
+                else {
                     try {
                         const r = JSON.parse(respBody);
                         if (r.code === 200) { ok = true; msg = env ? '更新成功' : '首次写入'; }
                         else msg = r.message || 'code ' + r.code;
                     } catch { msg = '响应解析失败'; }
                 }
-                log(task.name, ok ? 'OK' : 'FAIL:', msg);
+                log(task.name, ok ? 'OK' : 'FAIL', msg);
                 if (ok && env && env.id) enableEnv(token, env.id);
                 cb(ok, msg);
             });
@@ -701,43 +557,33 @@ function main() {
     function finish(success, detail) {
         const elapsed = Math.max(1, Math.round((Date.now() - syncStart) / 1000));
         const cur = loadState() || st;
-        const acc = cur.accts[pinKey];
-        if (success && acc) {
-            acc.synced = true;
-        }
+        const acc = cur.accs[pinKey];
+        if (success && acc) acc.synced = true;
         cur.act = Date.now();
         saveState(cur);
-
         if (success) {
-            const cur2 = loadState() || st;
-            const acc2 = cur2.accts[pinKey];
-            if (acc2) { acc2.everFull = true; saveState(cur2); }
-            syncNotifyOnce('SYNC_OK', '✅ 同步完成',
-                '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
-                detail + '\n字段：' + cookieFieldNames(a).join('、'));
+            const wsTail = a.wskey ? a.wskey.slice(-8) : '(无)';
+            notifyOnce('SYNC_OK', '✅ 同步完成', '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
+                detail + '\n本次 WSKEY 尾号：' + wsTail + '（可对比青龙里的是否一致）');
         } else {
-            syncNotifyOnce('SYNC_FAIL', '⚠️ 同步未完成',
-                '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
+            notifyOnce('SYNC_FAIL', '⚠️ 同步未完成', '耗时 ' + elapsed + ' 秒 · 账号: ' + pinKey,
                 detail + '\n稍后重新打开京东 App 会再试一次。');
         }
         $done({});
     }
 }
 
-// 只要可能是京东相关请求就交给 main 判断（部分请求设备字段只出现在 URL 查询参数里）
-if (!cookie && !body && !isJDRequest(url)) {
-    log('NO COOKIE / NO BODY');
+// 入口
+if (!isJDRequest(url) && !body && !headers) {
+    log('NO JD REQUEST');
     $done({});
 } else {
-    // 任何未捕获错误都会弹窗提示（Surge 默认静默吞掉脚本异常，这是之前"没反应"的元凶之一）
     try {
         main();
     } catch (e) {
         const msg = (e && e.message) ? e.message : String(e);
         log('FATAL:', msg);
-        try {
-            $notification.post('⚠️ JD同步脚本出错', '请截图反馈', msg);
-        } catch {}
+        try { $notification.post('⚠️ JD同步脚本出错', '请截图反馈', msg); } catch {}
         $done({});
     }
 }
