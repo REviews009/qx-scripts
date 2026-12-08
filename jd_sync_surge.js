@@ -1,335 +1,373 @@
-// JD 完整 Cookie 同步青龙（Surge http-request）
-// 抓到什么就写什么：所有抓到的字段全部写进 JD_COOKIE，抓齐登录态就同步并提示成功。
-// 没有"抓包不全"通知，不挑字段、不丢数据。
+// ==========================================
+// JD wskey + cookie 同步青龙（Surge http-request 脚本）
+// 【精简通知版】
+//   一轮流程最多 3 条通知：
+//   ① ⏳ 开始同步到青龙（副标题/内容含：已抓取 WSKEY + Cookie，账号 xxx）
+//   ② ✅ 同步成功 / ⚠️ 同步失败
+//   ③（仅当只抓到 cookie 等不到 wskey 时）⌛ 仍在等待 WSKEY，每会话一次
+//   "开始/获取到WSKEY/获取到Cookie" 三条合并为 ①，弹窗数量断崖式减少，
+//   并发竞态即使发生也不会再造成弹窗轰炸
+//
+// 【核心规则不变】
+//   1. wskey + cookie 两个都到手才同步，缺一个只静默等待
+//   2. 距上次京东流量超过 30 秒 → 新会话，清空缓存抓全新值
+//   3. 会话内值变化（重新登录）自动解锁重新同步
+//   4. 每账号每会话只同步一次；所有通知按"类型#账号"5 秒冷却
+// ==========================================
 
 const QL_URL = 'https://www-al.r47308557.nyat.app:53505';
 const QL_CLIENT_ID = 'Y57RsFPVBbz-';
 const QL_CLIENT_SECRET = 'UmUwXTnVE0qM1_pLCRNCfvdA';
 
-const SESSION_GAP_MS = 30 * 1000;
-const NOTIFY_GAP_MS = 5000;
+const SESSION_GAP_MS = 30 * 1000;   // 超过 30 秒无京东流量 → 下次算新会话
+const WSKEY_WAIT_MS  = 10 * 1000;   // 只有 cookie 时 10 秒后提示一次
+const RETRY_GAP_MS   = 8 * 1000;    // 同账号两次同步尝试最小间隔
+const NOTIFY_GAP_MS  = 5000;        // 同类通知最小冷却
+
 const DEBUG = true;
 
-const headers = $request.headers || {};
-const url = $request.url || '';
-const body = typeof $request.body === 'string' ? $request.body : '';
-
-// 全部字段：Cookie键名 -> 抓取别名（都按小写比对）
-const FIELDS = [
-    ['pt_key',          ['pt_key']],
-    ['pt_pin',          ['pt_pin']],
-    ['User-Agent',      ['user-agent']],
-    ['x-api-eid-token', ['x-api-eid-token', '3ab9d23f7a4b3css']],
-    ['uuid',            ['uuid']],
-    ['openudid',        ['openudid']],
-    ['d_brand',         ['d_brand']],
-    ['d_model',         ['d_model']],
-    ['osVersion',       ['osversion']],
-    ['build',           ['build']],
-    ['clientVersion',   ['clientversion']],
-    ['screen',          ['screen']],
-    ['area',            ['area']],
-    ['longitude',       ['longitude', 'lng']],
-    ['latitude',        ['latitude', 'lat']],
-    ['unionId',         ['unionid']],
-    ['wg-sdk-token',    ['wg-sdk-token', 'wgsdktoken']]
-];
-
+// ======================
+// 存储 / 日志 / 通知
+// ======================
 const S = {
     get: k => { try { return $persistentStore.read(k); } catch { return null; } },
     set: (k, v) => { try { $persistentStore.write(String(v), k); } catch {} }
 };
-const log = (...a) => { if (DEBUG) console.log('[JD]', ...a); };
+const log = (...args) => { if (DEBUG) console.log('[JD]', ...args); };
 
-function decode(s) {
-    let v = String(s);
-    try { v = decodeURIComponent(v); } catch {}
-    try { v = decodeURIComponent(v); } catch {}
-    return v;
-}
-function notify(type, title, sub, msg) {
+function notify(type, title, subtitle, body) {
     const key = 'JD_NT#' + type;
     const last = parseInt(S.get(key) || '0');
-    if (Date.now() - last < NOTIFY_GAP_MS) { log('notify skip', type); return; }
+    if (Date.now() - last < NOTIFY_GAP_MS) {
+        log('NOTIFY skip (cooldown):', type);
+        return;
+    }
     S.set(key, Date.now());
-    $notification.post(title, sub || '', msg || '');
-    log('notify', type, '|', title);
-}
-function isJD(u) {
-    try {
-        const h = String(u || '').split('/')[2] || '';
-        return /(^|\.)jd\.com$/i.test(h) || /(^|\.)360buyimg\.com$/i.test(h);
-    } catch { return false; }
+    $notification.post(title, subtitle || '', body || '');
+    log('NOTIFY:', type, '|', title, '|', subtitle || '');
 }
 
-// 把当前请求里所有来源的字段收集成 map（小写键 -> 值数组）
-function collect() {
-    const map = {};
-    function put(k, v) {
-        if (k === null || k === undefined || v === null || v === undefined) return;
-        const key = String(k).trim().toLowerCase();
-        const val = String(v).trim();
-        if (!key || !val) return;
-        if (!map[key]) map[key] = [];
-        if (map[key].indexOf(val) < 0) map[key].push(val);
-    }
-    // headers：cookie 按 ; 拆，其它整条作为值
+// ======================
+// 解析请求
+// ======================
+const headers = $request.headers || {};
+const url = $request.url || '';
+const body = typeof $request.body === 'string' ? $request.body : '';
+
+function getHeader(name) {
     for (const k in headers) {
-        const n = k.toLowerCase(), v = headers[k];
-        if (n === 'cookie') {
-            const arr = Array.isArray(v) ? v : [v];
-            arr.forEach(c => String(c).split(';').forEach(seg => {
-                const i = seg.indexOf('=');
-                if (i > 0) put(seg.substring(0, i), seg.substring(i + 1));
-            }));
-        } else {
-            put(k, Array.isArray(v) ? v.join('; ') : v);
+        if (k.toLowerCase() === name.toLowerCase()) {
+            const v = headers[k];
+            return Array.isArray(v) ? v.join('; ') : String(v);
         }
-    }
-    // body：form 或 JSON
-    if (body) {
-        const t = body.trim();
-        let j = null;
-        try { j = JSON.parse(t); } catch {}
-        if (j && typeof j === 'object') {
-            for (const k in j) { const v = j[k]; if (typeof v !== 'object') put(k, v); }
-        } else {
-            t.split('&').forEach(p => {
-                const i = p.indexOf('=');
-                if (i > 0) put(decode(p.substring(0, i)), decode(p.substring(i + 1)));
-            });
-        }
-    }
-    // url query
-    try {
-        const q = String(url).split('?')[1] || '';
-        if (q) q.split('&').forEach(p => {
-            const i = p.indexOf('=');
-            if (i > 0) put(decode(p.substring(0, i)), decode(p.substring(i + 1)));
-        });
-    } catch {}
-    return map;
-}
-
-function val(map, aliases) {
-    for (const a of aliases) {
-        const arr = map[String(a).toLowerCase()] || [];
-        if (arr.length) return decode(arr[0]);
     }
     return '';
 }
 
-// 从 UA 推导（README 允许，来自本账号真实抓包）
-function deriveUA(fields) {
-    const ua = fields['User-Agent'] || '';
-    if (!ua) return;
-    if (!fields['build'] && ua.indexOf('appBuild/') >= 0) {
-        const m = ua.match(/appBuild\/(\d{5,8})/); if (m) fields['build'] = m[1];
-    }
-    if (!fields['clientVersion'] && ua.indexOf('jdapp;iPhone;') === 0) {
-        const m = ua.match(/jdapp;iPhone;([\d.]+);/); if (m) fields['clientVersion'] = m[1];
-    }
-    if (!fields['osVersion']) {
-        const m = ua.match(/CPU iPhone OS (\d+(?:_\d+)+) like/); if (m) fields['osVersion'] = m[1].replace(/_/g, '.');
-    }
-    if (!fields['d_brand'] && ua.indexOf('jdapp;iPhone;') === 0) fields['d_brand'] = 'iPhone';
+const cookie = getHeader('Cookie');
+log('URL:', url.substring(0, 80));
+
+if (!cookie && !body) {
+    log('NO COOKIE / NO BODY');
+    $done({});
+} else {
+    main();
 }
 
+function pick(key) {
+    const ckRe = new RegExp('(?:^|;|&|\\s)\\s*' + key + '=([^;&\\s]+)');
+    let m = cookie.match(ckRe) || body.match(ckRe);
+    if (m && m[1]) return m[1];
+    m = url.match(new RegExp('[?&]' + key + '=([^?&\\s]+)'));
+    return (m && m[1]) ? m[1] : '';
+}
+
+function decode(s) {
+    try { return decodeURIComponent(s); } catch { return s; }
+}
+
+// ======================
+// 状态
+// st = { act, waitNotified, orphan:{wskey,t},
+//        accts: { pinKey: { wskey, wskeyPin, ck, ckPin, ckTime, synced, lastTry } } }
+// ======================
 function loadState() {
-    try {
-        const st = JSON.parse(S.get('JD_STATE')) || null;
-        if (!st) return null;
-        if (!st.accts || typeof st.accts !== 'object') st.accts = {};
-        if (!st.notified || typeof st.notified !== 'object') st.notified = {};
-        return st;
-    } catch { return null; }
+    try { return JSON.parse(S.get('JD_STATE')) || null; } catch { return null; }
 }
 function saveState(st) { S.set('JD_STATE', JSON.stringify(st)); }
 
-// 从青龙里本账号已有的完整 JD_COOKIE 解析字段（只补缺，不覆盖新抓到的）
-function parseExisting(str) {
-    const out = {};
-    if (!str) return out;
-    const pm = str.match(/pt_pin=([^;]+)/);
-    if (pm && decode(pm[1]) !== pinKey) return out;
-    // User-Agent 到下一个"字段名="之前
-    const ua = str.match(/User-Agent=([\s\S]*?);(?=(?:[A-Za-z][\w-]*)=)/);
-    if (ua) out['User-Agent'] = decode(ua[1]);
-    FIELDS.forEach(([key, aliases]) => {
-        if (key === 'User-Agent' || key === 'pt_pin' || key === 'pt_key') return;
-        const re = new RegExp('(?:^|;)' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=([^;]+)');
-        const m = str.match(re);
-        if (m && m[1]) out[key] = decode(m[1]);
-    });
-    return out;
-}
-
-// 组装 Cookie：所有有值的字段都写进去
-function buildCookie(f) {
-    const pairs = [];
-    FIELDS.forEach(([key]) => {
-        const v = f[key];
-        if (!v) return;
-        if (key === 'openudid' && f['uuid'] && v === f['uuid']) return; // openudid==uuid 时省略
-        pairs.push(key + '=' + v);
-    });
-    return pairs.join(';');
-}
-
-let st = null, pinKey = '';
-
 function main() {
-    if (!isJD(url)) { $done({}); return; }
-    const map = collect();
-    const wskey = val(map, ['wskey']);
-    const pin = val(map, ['pt_pin']) || val(map, ['pin']);
-    const ptKey = val(map, ['pt_key']);
-    if (!wskey && !ptKey && !pin) { $done({}); return; }
+    const pin   = pick('pin') || pick('pt_pin');
+    const wskey = pick('wskey');
+    const ptKey = pick('pt_key');
+
+    log('pin:', pin ? 'YES' : 'NO',
+        '| wskey:', wskey ? 'YES' : 'NO',
+        '| pt_key:', ptKey ? 'YES' : 'NO');
+
+    if (!wskey && !ptKey) {
+        log('Nothing to capture');
+        $done({});
+        return;
+    }
 
     const now = Date.now();
-    st = loadState();
+    let st = loadState();
+
+    // ---------- 会话判断：超时 → 全新会话，清空重来 ----------
     if (!st || now - (st.act || 0) > SESSION_GAP_MS) {
-        st = { act: now, notified: {}, orphan: null, accts: {} };
-        log('=== NEW SESSION ===');
+        st = { act: now, waitNotified: false, orphan: null, accts: {} };
+        log('=== NEW SESSION, all caches cleared ===');
     }
     st.act = now;
 
-    // 无 pin：wskey 暂存（静默），等带 pin 的请求认领
+    // ---------- 无 pin：wskey 暂存（静默，不弹窗），等带 pin 的请求认领 ----------
     if (!pin) {
-        if (wskey && (!st.orphan || st.orphan.wskey !== wskey)) st.orphan = { wskey, t: now };
+        if (wskey && (!st.orphan || st.orphan.wskey !== wskey)) {
+            st.orphan = { wskey: wskey, t: now };
+        }
         saveState(st);
-        $done({}); return;
+        log('NO PIN, wskey stashed silently');
+        $done({});
+        return;
     }
-    pinKey = decode(pin);
-    let a = st.accts[pinKey];
-    if (!a) a = st.accts[pinKey] = { wskey: '', wskeyTs: 0, f: {}, synced: false, lastTry: 0 };
 
-    // 认领新抓到的无主 wskey（新值覆盖旧值）
-    if (st.orphan && st.orphan.wskey && now - (st.orphan.t || 0) < 10 * 60 * 1000) {
-        if (st.orphan.wskey !== a.wskey && (st.orphan.t || 0) > (a.wskeyTs || 0)) {
-            a.wskey = st.orphan.wskey; a.wskeyTs = st.orphan.t; a.synced = false;
-            st.orphan = null; log('adopt new wskey');
+    const pinKey = decode(pin);
+    let a = st.accts[pinKey];
+    if (!a) {
+        a = st.accts[pinKey] = {
+            wskey: '', wskeyPin: '', ck: '', ckPin: '', ckTime: 0,
+            synced: false, lastTry: 0
+        };
+    }
+
+    // ---------- 认领无主 wskey（10 分钟内有效，静默） ----------
+    if (!a.wskey && st.orphan && st.orphan.wskey && now - st.orphan.t < 10 * 60 * 1000) {
+        log('Adopt orphan wskey for', pinKey);
+        a.wskey = st.orphan.wskey;
+        a.wskeyPin = pin;
+        st.orphan = null;
+    }
+
+    // ---------- 抓取 wskey（静默入库，变化则解锁重同步） ----------
+    if (wskey && a.wskey !== wskey) {
+        if (a.wskey) log('WSKEY changed for', pinKey, '→ unlock resync');
+        a.wskey = wskey;
+        a.wskeyPin = pin;
+        a.synced = false;
+    }
+
+    // ---------- 抓取 cookie（静默入库，变化则解锁重同步） ----------
+    if (ptKey) {
+        const ck = `pt_key=${ptKey};pt_pin=${pin};`;
+        if (a.ck !== ck) {
+            if (a.ck) log('COOKIE changed for', pinKey, '→ unlock resync');
+            a.ck = ck;
+            a.ckPin = pin;
+            a.ckTime = now;
+            a.synced = false;
         }
     }
-    if (wskey && wskey !== a.wskey) { a.wskey = wskey; a.wskeyTs = now; a.synced = false; log('catch wskey'); }
 
-    // 一个一个抓字段：抓到就存，抓不到保持已有值
-    FIELDS.forEach(([key, aliases]) => {
-        const v = val(map, aliases);
-        if (v && a.f[key] !== v) { a.f[key] = v; a.synced = false; log('catch', key); }
-    });
-    deriveUA(a.f);
-    saveState(st);
-
-    // 只等登录态（wskey + pt_key + pt_pin），设备字段有多少写多少，绝不以缺字段为由跳过
-    if (!a.wskey || !a.f['pt_key'] || !a.f['pt_pin']) {
-        log('waiting login (silent): wskey', !!a.wskey, 'pt_key', !!a.f['pt_key'], 'pt_pin', !!a.f['pt_pin']);
-        $done({}); return;
+    // ---------- 只有 cookie、还没等到 wskey：每会话提示一次 ----------
+    if (a.ck && !a.wskey && !st.waitNotified && now - a.ckTime > WSKEY_WAIT_MS) {
+        st.waitNotified = true;
+        saveState(st);
+        notify('WAIT#' + pinKey, '⌛ 仍在等待 WSKEY', '账号: ' + pinKey,
+            '已获取 Cookie，拿到 WSKEY 后自动同步');
+        $done({});
+        return;
     }
-    if (a.f['pt_pin'] !== pinKey) { $done({}); return; }
-    if (a.synced) { log('already synced this session'); $done({}); return; }
 
-    a.lastTry = now; saveState(st);
+    // ---------- 【硬性条件】两个都到手才同步 ----------
+    if (!a.wskey || !a.ck) {
+        saveState(st);
+        log('Need BOTH. wskey:', !!a.wskey, '| cookie:', !!a.ck, '| keep waiting');
+        $done({});
+        return;
+    }
 
-    getToken(token => {
-        // 抓不到的设备字段，从本账号青龙已有完整 Cookie 补（只补缺）
-        fetchExisting(token, existing => {
-            const ex = parseExisting(existing);
-            Object.keys(ex).forEach(k => { if (!a.f[k] && ex[k]) a.f[k] = ex[k]; });
-            deriveUA(a.f);
-            saveState(st);
+    // cookie 必须属于当前账号（多账号防串号）
+    if (a.ckPin !== pin && decode(a.ckPin) !== pinKey) {
+        saveState(st);
+        log('Cookie belongs to another pin, skip');
+        $done({});
+        return;
+    }
 
-            const cookie = buildCookie(a.f);
-            const tasks = [
-                { name: 'JD_COOKIE', value: cookie },
-                { name: 'JD_WSCK', value: 'pin=' + pinKey + ';wskey=' + a.wskey + ';' }
-            ];
-            log('SYNC fields:', Object.keys(a.f).length, 'cookie len:', cookie.length);
-            notify('SYNC_GO#' + pinKey, '⏳ 开始同步到青龙', '账号: ' + pinKey, '正在写入青龙…');
+    // 本会话该账号已同步过且值未变 → 静默
+    if (a.synced) {
+        saveState(st);
+        log('Already synced this session for', pinKey);
+        $done({});
+        return;
+    }
 
-            const results = [];
-            let i = 0;
-            (function next() {
-                if (i >= tasks.length) {
-                    const ok = results.every(r => r.ok);
-                    const detail = results.map(r => (r.ok ? '✅ ' : '❌ ') + r.name).join('  ');
-                    finish(ok, detail);
-                    return;
-                }
-                const t = tasks[i++];
-                syncOne(token, t, (o, m) => { results.push({ name: t.name, ok: o }); next(); });
-            })();
-        });
-    });
+    // 失败重试节流
+    if (now - a.lastTry < RETRY_GAP_MS) {
+        saveState(st);
+        log('Retry throttle for', pinKey);
+        $done({});
+        return;
+    }
+    a.lastTry = now;
+    saveState(st);   // 抓取结果先落盘，再开始网络操作
 
-    function getToken(cb, n) {
-        n = n || 0;
-        const u = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) + '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
-        $httpClient.get(u, (err, res, rb) => {
-            let token = null;
-            if (!err) { try { token = (JSON.parse(rb).data || {}).token || null; } catch {} }
-            if (token) { cb(token); return; }
-            if (n < 2) setTimeout(() => getToken(cb, n + 1), 1000);
-            else { notify('SYNC_FAIL#' + pinKey, '⚠️ 同步失败', '账号: ' + pinKey, '连不上青龙'); $done({}); }
+    // ---------- 组装任务（只用本会话全新值） ----------
+    const wkPin = a.wskeyPin || pin;
+    const tasks = [
+        { name: 'JD_WSCK',   value: `pin=${wkPin};wskey=${a.wskey};` },
+        { name: 'JD_COOKIE', value: a.ck }
+    ];
+
+    log('BOTH captured. Syncing:', tasks.map(t => t.name).join(' + '), 'for', pinKey);
+
+    // 唯一的"开始"通知：把抓取结果合并进这一条
+    notify('SYNC_GO#' + pinKey, '⏳ 开始同步到青龙',
+        '账号: ' + pinKey,
+        '已抓取 WSKEY + Cookie，正在写入青龙');
+
+    // ======================
+    // TOKEN（带重试）
+    // ======================
+    function getToken(cb, retries = 0) {
+        const MAX_RETRIES = 2, RETRY_DELAY = 1000;
+        const tokenUrl = QL_URL + '/open/auth/token?client_id=' + encodeURIComponent(QL_CLIENT_ID) +
+                         '&client_secret=' + encodeURIComponent(QL_CLIENT_SECRET);
+
+        $httpClient.get(tokenUrl, function (err, res, respBody) {
+            let token = null, reason = '';
+            if (err) {
+                reason = err.message || String(err);
+            } else {
+                try {
+                    const j = JSON.parse(respBody);
+                    token = (j.data && j.data.token) || null;
+                    if (!token) reason = j.message || 'no token in response';
+                } catch { reason = '响应解析失败'; }
+            }
+
+            if (token) { log('Token OK'); cb(token); return; }
+
+            if (retries < MAX_RETRIES) {
+                log('Token failed:', reason, '| retry ' + (retries + 1));
+                setTimeout(() => getToken(cb, retries + 1), RETRY_DELAY);
+            } else {
+                finish(false, '无法连接青龙：' + reason);
+            }
         });
     }
-    function fetchExisting(token, cb) {
-        const u = QL_URL + '/open/envs?searchValue=JD_COOKIE&t=' + Date.now();
-        $httpClient.get({ url: u, headers: { Authorization: 'Bearer ' + token } }, (err, res, rb) => {
-            if (err || !rb) { cb(''); return; }
-            try {
-                const list = JSON.parse(rb).data || [];
-                const env = list.find(x => x.name === 'JD_COOKIE' && x.value &&
-                    (x.value.indexOf(pinKey) >= 0 || String(x.remarks || '').indexOf(pinKey) >= 0));
-                cb(env ? env.value : '');
-            } catch { cb(''); }
-        });
-    }
+
+    // ======================
+    // 查找 ENV（编码/解码 pin + 备注匹配）
+    // ======================
     function findEnv(token, name, cb) {
-        const u = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
-        $httpClient.get({ url: u, headers: { Authorization: 'Bearer ' + token } }, (err, res, rb) => {
-            if (err || !rb) { cb(null); return; }
+        const pins = [pin, pinKey, wkPin, decode(wkPin)].filter(p => p);
+        const searchUrl = QL_URL + '/open/envs?searchValue=' + encodeURIComponent(name) + '&t=' + Date.now();
+
+        $httpClient.get({ url: searchUrl, headers: { Authorization: 'Bearer ' + token } }, function (err, res, respBody) {
+            if (err || !respBody) { cb(null); return; }
             try {
-                const list = JSON.parse(rb).data || [];
-                cb(list.find(x => x.name === name && x.value &&
-                    (x.value.indexOf(pinKey) >= 0 || String(x.remarks || '').indexOf(pinKey) >= 0)) || null);
+                const list = JSON.parse(respBody).data || [];
+                const env = list.find(x =>
+                    x.name === name && x.value &&
+                    (pins.some(p => x.value.includes(p)) || String(x.remarks || '').includes(pinKey))
+                );
+                log('ENV', name, env ? 'FOUND (id:' + env.id + ')' : 'NEW');
+                cb(env || null);
             } catch { cb(null); }
         });
     }
+
+    function enableEnv(token, id) {
+        if (!id) return;
+        $httpClient.put({
+            url: QL_URL + '/open/envs/enable?t=' + Date.now(),
+            headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify([id])
+        }, () => {});
+    }
+
+    // ======================
+    // 同步单个变量
+    // ======================
     function syncOne(token, task, cb) {
-        findEnv(token, task.name, env => {
-            const h = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
-            const b = { name: task.name, value: task.value, remarks: pinKey };
-            const done = (err, res, rb) => {
-                let ok = false;
-                if (!err && rb) { try { ok = JSON.parse(rb).code === 200; } catch {} }
-                if (ok && env && env.id) $httpClient.put({ url: QL_URL + '/open/envs/enable?t=' + Date.now(), headers: h, body: JSON.stringify([env.id]) }, () => {});
-                cb(ok);
+        findEnv(token, task.name, function (env) {
+            const reqHeaders = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+            const commonBody = { name: task.name, value: task.value, remarks: pinKey };
+
+            const doRequest = done => {
+                if (env && env.id) {
+                    log('UPDATE', task.name);
+                    $httpClient.put({
+                        url: QL_URL + '/open/envs?t=' + Date.now(),
+                        headers: reqHeaders,
+                        body: JSON.stringify(Object.assign({ id: env.id }, commonBody))
+                    }, done);
+                } else {
+                    log('CREATE', task.name);
+                    $httpClient.post({
+                        url: QL_URL + '/open/envs?t=' + Date.now(),
+                        headers: reqHeaders,
+                        body: JSON.stringify([commonBody])
+                    }, done);
+                }
             };
-            if (env && env.id) $httpClient.put({ url: QL_URL + '/open/envs?t=' + Date.now(), headers: h, body: JSON.stringify(Object.assign({ id: env.id }, b)) }, done);
-            else $httpClient.post({ url: QL_URL + '/open/envs?t=' + Date.now(), headers: h, body: JSON.stringify([b]) }, done);
+
+            doRequest(function (err, res, respBody) {
+                let ok = false, msg = '';
+                if (err || !respBody) {
+                    msg = '网络错误';
+                } else {
+                    try {
+                        const r = JSON.parse(respBody);
+                        if (r.code === 200) { ok = true; msg = env ? '更新成功' : '首次写入'; }
+                        else msg = r.message || 'code ' + r.code;
+                    } catch { msg = '响应解析失败'; }
+                }
+                log(task.name, ok ? 'OK' : 'FAIL:', msg);
+                if (ok && env && env.id) enableEnv(token, env.id);
+                cb(ok, msg);
+            });
         });
     }
-    function finish(ok, detail) {
+
+    // ======================
+    // 主流程
+    // ======================
+    getToken(function (token) {
+        if (!token) return;
+
+        const results = [];
+        let i = 0;
+        (function next() {
+            if (i >= tasks.length) {
+                const allOk = results.every(r => r.ok);
+                const lines = results.map(r => (r.ok ? '✅ ' : '❌ ') + r.name + '：' + r.msg).join('\n');
+                finish(allOk, lines);
+                return;
+            }
+            const task = tasks[i++];
+            syncOne(token, task, function (ok, msg) {
+                results.push({ name: task.name, ok: ok, msg: msg });
+                next();
+            });
+        })();
+    });
+
+    function finish(success, detail) {
         const cur = loadState() || st;
-        if (!cur.accts) cur.accts = {};
         const acc = cur.accts[pinKey];
-        if (ok && acc) acc.synced = true;
+        if (success && acc) acc.synced = true;
         cur.act = Date.now();
         saveState(cur);
-        if (ok) notify('SYNC_OK#' + pinKey, '✅ 同步成功', '账号: ' + pinKey, detail);
-        else notify('SYNC_FAIL#' + pinKey, '⚠️ 同步失败', '账号: ' + pinKey, detail);
-        $done({});
-    }
-}
 
-if (!isJD(url) && !body && !headers) { $done({}); }
-else {
-    try { main(); }
-    catch (e) {
-        const msg = (e && e.message) ? e.message : String(e);
-        log('FATAL:', msg);
-        try { $notification.post('⚠️ JD同步脚本出错', '请截图反馈', msg); } catch {}
+        if (success) {
+            notify('SYNC_OK#' + pinKey, '✅ 同步成功', '账号: ' + pinKey, detail);
+        } else {
+            notify('SYNC_FAIL#' + pinKey, '⚠️ 同步失败', '账号: ' + pinKey,
+                detail + '\n稍后自动重试');
+        }
         $done({});
     }
 }
